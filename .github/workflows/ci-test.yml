@@ -1,0 +1,115 @@
+name: CI - Test (Rigorous Suite)
+
+on:
+  push:
+    branches:
+      - test
+  pull_request:
+    branches:
+      - test
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-format:
+    name: Lint & Format (Ruff)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --dev
+
+      - name: Ruff lint check
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+  type-check:
+    name: Type Check (Mypy Strict)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --dev
+
+      - name: Run mypy
+        run: uv run mypy src tests
+
+  security-and-hygiene:
+    name: Security & Git Data Hygiene
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --dev
+
+      - name: Run Bandit security scan
+        run: uv run bandit -r src/ -ll
+
+      - name: Verify zero forbidden data or env files tracked in Git
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden=$(git ls-files | grep -Ei '(\.(csv|xlsx|parquet)$|(^|/)\.env(\..+)?$)' || true)
+          if [[ -n "$forbidden" ]]; then
+            echo "ERROR: Forbidden .csv, .xlsx, .parquet, or .env files are tracked in Git:"
+            echo "$forbidden"
+            exit 1
+          fi
+          echo "Git hygiene passed: zero forbidden data or .env files tracked."
+
+  test-and-build:
+    name: Test Coverage (>=80%) & Package Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --dev
+
+      - name: Run pytest with coverage gate (>=80%)
+        run: uv run pytest --cov=payment_project --cov-report=term-missing --cov-fail-under=80
+
+      - name: Build distribution packages
+        run: uv build

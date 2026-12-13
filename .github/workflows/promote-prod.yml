@@ -1,0 +1,128 @@
+name: Promote Test to Prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Semantic release version (e.g., 0.1.0)"
+        required: true
+        type: string
+      confirm:
+        description: "Type PROMOTE to release test to prod (main)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  verify-test-gate:
+    name: Verify Release Inputs & Test CI Gate
+    runs-on: ubuntu-latest
+    outputs:
+      test_sha: ${{ steps.verify-gate.outputs.test_sha }}
+
+    steps:
+      - name: Validate promotion inputs
+        shell: bash
+        env:
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM_INPUT" != "PROMOTE" ]]; then
+            echo "ERROR: Confirmation failed. Expected 'PROMOTE', got '${CONFIRM_INPUT}'."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid release_version '${RELEASE_VERSION}'. Must match semantic version X.Y.Z (e.g., 0.1.0)."
+            exit 1
+          fi
+          echo "Validated promotion inputs for release v${RELEASE_VERSION}."
+
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+        with:
+          ref: test
+          fetch-depth: 0
+
+      - name: Verify CI - Test (Rigorous Suite) passed on origin/test SHA
+        id: verify-gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          git fetch origin test --tags
+          TEST_SHA="$(git rev-parse origin/test)"
+          echo "Checking CI - Test (Rigorous Suite) status for origin/test commit ${TEST_SHA}..."
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v${RELEASE_VERSION}" >/dev/null 2>&1; then
+            echo "ERROR: Tag v${RELEASE_VERSION} already exists on origin. Choose a new semantic version."
+            exit 1
+          fi
+
+          SUCCESS_COUNT=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${TEST_SHA}&per_page=100" \
+            --jq '[.workflow_runs[] | select(.name == "CI - Test (Rigorous Suite)" and .head_sha == "'"${TEST_SHA}"'" and .status == "completed" and .conclusion == "success")] | length')
+
+          if [[ "$SUCCESS_COUNT" -lt 1 ]]; then
+            echo "ERROR: Aborting promotion. No completed successful run of 'CI - Test (Rigorous Suite)' found for exact origin/test commit SHA ${TEST_SHA}."
+            exit 1
+          fi
+
+          echo "Verified: 'CI - Test (Rigorous Suite)' succeeded (${SUCCESS_COUNT} matching run(s)) on ${TEST_SHA}."
+          echo "test_sha=${TEST_SHA}" >> "$GITHUB_OUTPUT"
+
+  promote-to-main:
+    name: Promote Test to Main & Publish Release
+    needs: verify-test-gate
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge origin/test into main, tag, and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          VERIFIED_TEST_SHA: ${{ needs.verify-test-gate.outputs.test_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main test --tags
+          CURRENT_TEST_SHA="$(git rev-parse origin/test)"
+          if [[ "$CURRENT_TEST_SHA" != "$VERIFIED_TEST_SHA" ]]; then
+            echo "ERROR: origin/test changed from verified SHA ${VERIFIED_TEST_SHA} to ${CURRENT_TEST_SHA} during promotion. Aborting."
+            exit 1
+          fi
+
+          git checkout -B main origin/main
+          if git merge --ff-only "$VERIFIED_TEST_SHA"; then
+            echo "Fast-forwarded main to ${VERIFIED_TEST_SHA}."
+          else
+            echo "Fast-forward not possible; creating clean merge commit from ${VERIFIED_TEST_SHA}..."
+            git merge --no-ff --no-edit "$VERIFIED_TEST_SHA" -m "chore(release): promote test (${VERIFIED_TEST_SHA}) to main for v${RELEASE_VERSION}"
+          fi
+
+          TAG="v${RELEASE_VERSION}"
+          git push origin main
+          git tag -a "$TAG" -m "Release ${TAG} (promoted from test @ ${VERIFIED_TEST_SHA})"
+          git push origin "$TAG"
+
+          gh release create "$TAG" \
+            --target main \
+            --title "Release ${TAG}" \
+            --generate-notes
+
+          echo "Successfully promoted origin/test (${VERIFIED_TEST_SHA}) to main and published ${TAG}."

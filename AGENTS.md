@@ -1,0 +1,40 @@
+# AGENTS.md — PaymentProject Standing Engineering Instructions
+
+These standing instructions apply to all sessions working in `PaymentProject`.
+
+## 1. Package Manager
+- Always use `uv` for dependency management and command execution (`uv add`, `uv run pytest`, `uv run python ...`).
+- Never use bare `pip install` or modify `.venv/` directly.
+
+## 2. Non-Custodial Boundary
+- `PaymentProject` is a non-custodial Indian digital payments reliability, UPI Account Takeover (ATO) fraud, and D2C COD/RTO risk engine.
+- Never store, log, or process raw card PANs, CVVs, UPI PINs, OTPs, or plain-text PII.
+- Accept only salted SHA-256 hashes, 6-digit BINs, issuer bank codes, and coarse geo/pincode signals.
+
+## 3. India Mandatory 2FA Context
+- Domestic UPI and card rails require dynamic 2FA (RBI Directions, effective Apr 2026).
+- Do not write US-style CVV-only or 1FA fallback rules for domestic payment rails.
+
+## 4. Three Core Pillars
+- **Pillar 1 — Multi-Payment-Gateway Routing:** Razorpay, Cashfree, and PayU webhooks + NPCI bank/PSP priors + CUSUM circuit breaker + Contextual Thompson Sampling.
+- **Pillar 2 — UPI ATO & Velocity Guard:** PaySim-derived velocity/behavioral features + LightGBM/ONNX inference.
+- **Pillar 3 — D2C COD/RTO Risk Gatekeeper:** India Orders & Returns + rolling historical refusal features + LightGBM/ONNX outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`.
+
+## 5. Strict Data Hygiene
+- Treat `data/raw/` as strictly read-only. Never mutate or overwrite raw source datasets in place.
+- For PaySim, **ALWAYS** drop `oldbalanceOrg`, `newbalanceOrig`, `oldbalanceDest`, and `newbalanceDest` from model features to prevent simulator label leakage.
+
+## 6. ML & Latency Discipline
+- Evaluate imbalanced fraud models using **PR-AUC** and **Recall at strict `0.1%` FPR** (never raw accuracy).
+- Keep synchronous `/v1/evaluate` logic under a **100ms hard budget** (**<35ms p99 target**). Never call LLMs or run OLAP queries on the hot path.
+
+## 7. Coding Standards & Workflow
+- Target **Python 3.12+** with strict type hints and **Pydantic v2** schemas.
+- Organize application code into modular packages under `src/payment_project/` (`api/`, `data/`, `features/`, `models/`, `routing/`, `webhooks/`) and place unit tests under `tests/` using `pytest`.
+- State a brief plan before multi-file edits and verify all changes by running commands/tests in the terminal.
+
+## 8. Git & 4-Stage Release Rules
+- Never commit directly to `main` or `test`. Treat `main` (Prod) and `test` (Test) as protected release branches.
+- Perform all day-to-day development on `feature/*` branches created from `dev`, and integrate changes via `feature/*` -> `dev` -> `test` -> `main`.
+- Before committing, run `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy src tests`, and `uv run pytest` locally (and ensure pre-commit hooks pass).
+- Never stage or commit raw datasets, secrets, or forbidden artifacts (`.csv`, `.xlsx`, `.parquet`, `.env`, or files under `data/raw/`).
