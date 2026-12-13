@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Non-custodial Indian digital payments reliability, UPI ATO fraud, and D2C COD/RTO risk engine"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "duckdb>=2.0.1",
+    "openpyxl>=3.1.5",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/payment_project"]
@@ -72,4 +75,5 @@ dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.7",
+    "types-openpyxl>=3.1.5.20261204",
 ]
