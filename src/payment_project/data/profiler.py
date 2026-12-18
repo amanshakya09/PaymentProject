@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import statistics
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import duckdb
@@ -26,22 +30,63 @@ LEAKY_PAYSIM_COLUMNS: tuple[str, ...] = (
     "oldbalanceDest",
     "newbalanceDest",
 )
+PAYSIM_RULE_FLAG_COLUMNS: tuple[str, ...] = ("isFlaggedFraud",)
+PAYSIM_ENTITY_ID_COLUMNS: tuple[str, ...] = ("nameOrig", "nameDest")
+PAYSIM_TARGET_COLUMNS: tuple[str, ...] = ("isFraud",)
+PAYSIM_BEHAVIORAL_COLUMNS: tuple[str, ...] = ("step", "type", "amount")
+
+POST_CHECKOUT_COD_COLUMNS: frozenset[str] = frozenset(
+    {
+        "shipped_datetime",
+        "delivered_datetime",
+        "actual_delivery_days",
+        "is_late_delivery",
+        "order_status",
+        "cancel_reason",
+        "item_status",
+        "is_returned",
+        "review_rating",
+        "return_id",
+        "return_requested_date",
+        "days_to_return",
+        "return_reason",
+        "return_status",
+        "refund_mode",
+        "refund_amount",
+        "refund_days",
+    }
+)
 
 _MONTH_ORDER: dict[str, int] = {
     "jan": 1,
+    "january": 1,
     "feb": 2,
+    "february": 2,
     "mar": 3,
+    "march": 3,
     "apr": 4,
+    "april": 4,
     "may": 5,
     "jun": 6,
+    "june": 6,
     "jul": 7,
+    "july": 7,
     "aug": 8,
+    "august": 8,
     "sep": 9,
+    "sept": 9,
+    "september": 9,
     "oct": 10,
+    "october": 10,
     "nov": 11,
+    "november": 11,
     "dec": 12,
+    "december": 12,
 }
 _NUMERIC_TEXT_RE = re.compile(r"^[+-]?\d[\d,]*(\.\d+)?%?$|^-+$")
+_COMMA_NUMBER_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{2,3})+(?:\.\d+)?$")
+_PCT_TEXT_RE = re.compile(r"^([+-]?\d[\d,]*(?:\.\d+)?)%$")
+_DASH_PLACEHOLDER_RE = re.compile(r"^-+$")
 _YEAR_MONTH_TOKEN_RE = re.compile(
     r"[-_](20\d{2})[-_](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{2})\b",
     re.IGNORECASE,
@@ -50,8 +95,39 @@ _MONTH_YEAR_TOKEN_RE = re.compile(
     r"[-_](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-_]?(20\d{2})\b",
     re.IGNORECASE,
 )
-_DATE_DTYPES = frozenset({"DATE", "TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"})
+_BANNER_MONTH_RE = re.compile(
+    r"\b(January|February|March|April|May|June|July|August|September|Sept|"
+    r"October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r"['\u2019\s-]*(?:20)?(\d{2})?\b",
+    re.IGNORECASE,
+)
+_DATE_DTYPES = frozenset(
+    {"DATE", "TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}
+)
 _CATEGORICAL_DTYPES = frozenset({"VARCHAR", "BOOLEAN"})
+_PCT_HEADER_KEYWORDS: tuple[str, ...] = ("%", "percent", "ratio")
+_ENTITY_HEADER_KEYWORDS: tuple[str, ...] = (
+    "remitter bank",
+    "beneficiary bank",
+    "payee psp",
+    "payer psp",
+    "payer_psp",
+    "application name",
+    "bank",
+)
+_DEFAULT_FULL_CATEGORICAL_THRESHOLD = 20
+
+
+@dataclass(frozen=True)
+class CellHygieneStats:
+    """Cell-level formatting and character hygiene metrics for an NPCI worksheet."""
+
+    pct_float_count: int = 0
+    pct_string_count: int = 0
+    comma_numeric_string_count: int = 0
+    dash_placeholder_count: int = 0
+    nbsp_cell_count: int = 0
+    double_space_entity_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -64,6 +140,9 @@ class NpciSheetProfile:
     columns: tuple[str, ...]
     data_row_count: int
     title_banner: str | None = None
+    content_hash: str = ""
+    hygiene: CellHygieneStats = CellHygieneStats()
+    entity_values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,11 +154,12 @@ class NpciFileProfile:
     month_label: str | None
     filename: str
     sheets: tuple[NpciSheetProfile, ...]
+    content_hash: str = ""
 
 
 @dataclass(frozen=True)
 class NpciAnomaly:
-    """Schema, sheet, or row-count anomaly detected across an NPCI report series."""
+    """Schema, sheet, duplicate, banner, hygiene, or row-count anomaly for NPCI reports."""
 
     subfolder: str
     series: str
@@ -89,12 +169,21 @@ class NpciAnomaly:
 
 
 @dataclass(frozen=True)
+class NpciEntityVariant:
+    """Group of raw entity spellings that collapse to the same normalized key."""
+
+    canonical_key: str
+    variants: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class NpciSubfolderSummary:
-    """Aggregated NPCI profiles and cross-month schema comparison for one subfolder."""
+    """Aggregated NPCI profiles, anomalies, and entity variants for one subfolder."""
 
     subfolder: str
     files: tuple[NpciFileProfile, ...]
     anomalies: tuple[NpciAnomaly, ...]
+    entity_variants: tuple[NpciEntityVariant, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -131,15 +220,20 @@ class PaySimProfile:
     type_breakdown: tuple[PaySimTypeBreakdown, ...]
     leaky_columns_present: tuple[str, ...]
     leaky_columns_missing: tuple[str, ...]
+    flagged_fraud_count: int = 0
+    flagged_fraud_overlap_count: int = 0
+    zero_amount_count: int = 0
+    zero_amount_fraud_count: int = 0
 
 
 @dataclass(frozen=True)
 class CategoricalColumnSummary:
-    """Cardinality and top values for a categorical, status, payment, or return column."""
+    """Cardinality and value counts for a categorical, status, payment, or return column."""
 
     column_name: str
     distinct_count: int
     top_values: tuple[tuple[str, int], ...]
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,6 +259,16 @@ class PaymentReturnBreakdown:
 
 
 @dataclass(frozen=True)
+class StatusReturnCrossTabRow:
+    """Row in the order_status x is_returned x return_status cross-tab."""
+
+    order_status: str
+    is_returned: str
+    return_status: str | None
+    row_count: int
+
+
+@dataclass(frozen=True)
 class CodRtoProfile:
     """Streaming DuckDB profile of the India e-commerce orders and returns dataset."""
 
@@ -180,6 +284,11 @@ class CodRtoProfile:
     overall_rto_count: int | None
     overall_rto_rate_pct: float | None
     payment_breakdowns: tuple[PaymentReturnBreakdown, ...]
+    order_status_breakdown: tuple[tuple[str, int], ...] = ()
+    status_return_crosstab: tuple[StatusReturnCrossTabRow, ...] = ()
+    right_censoring_warning: str | None = None
+    type_warnings: tuple[str, ...] = ()
+    post_checkout_columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,7 +341,7 @@ def _looks_like_sub_header(header_row: Sequence[object], candidate_row: Sequence
     if any(_is_numeric_like(cell) for cell in non_empty):
         return False
 
-    # Sub-header rows either leave leading ID columns blank or fill blank slots under merged parent headers.
+    # Sub-headers leave leading ID columns blank or fill blank slots under merged parent headers.
     has_leading_blank = _is_empty_cell(trimmed[0])
     fills_parent_gap = any(
         idx < len(header_row)
@@ -268,6 +377,81 @@ def _combine_header_rows(
     return tuple(combined)
 
 
+def _format_decimal_canonical(dec: Decimal) -> str:
+    """Format a Decimal without exponent or redundant trailing zeros for stable hashing."""
+    normalized = dec.normalize()
+    if normalized == 0:
+        return "0"
+    rendered = format(normalized, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered
+
+
+def _normalize_cell_for_hash(value: object) -> str:
+    """Normalize cell values so casing and leading-zero '%' differences hash identically."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return f"bool:{int(value)}"
+    if isinstance(value, (int, float)):
+        try:
+            return _format_decimal_canonical(Decimal(str(value)))
+        except InvalidOperation:
+            return str(value)
+    text = _clean_cell_text(value)
+    if not text:
+        return ""
+    pct_match = _PCT_TEXT_RE.fullmatch(text)
+    if pct_match:
+        raw_num = pct_match.group(1).replace(",", "")
+        try:
+            return _format_decimal_canonical(Decimal(raw_num) / Decimal(100))
+        except InvalidOperation:
+            return text.lower()
+    if _COMMA_NUMBER_RE.fullmatch(text):
+        try:
+            return _format_decimal_canonical(Decimal(text.replace(",", "")))
+        except InvalidOperation:
+            return text.lower()
+    try:
+        if _NUMERIC_TEXT_RE.fullmatch(text) and not _DASH_PLACEHOLDER_RE.fullmatch(text):
+            return _format_decimal_canonical(Decimal(text))
+    except InvalidOperation:
+        pass
+    return text.lower()
+
+
+def _detect_pct_col_indices(columns: Sequence[str]) -> frozenset[int]:
+    """Identify column indices whose headers denote percentage or ratio metrics."""
+    indices: set[int] = set()
+    for idx, col in enumerate(columns):
+        lower = col.lower()
+        if any(keyword in lower for keyword in _PCT_HEADER_KEYWORDS):
+            indices.add(idx)
+    return frozenset(indices)
+
+
+def _detect_entity_col_index(columns: Sequence[str]) -> int | None:
+    """Locate the primary bank/PSP/app entity name column index if present."""
+    for idx, col in enumerate(columns):
+        lower = col.lower()
+        if any(keyword in lower for keyword in _ENTITY_HEADER_KEYWORDS):
+            return idx
+    return None
+
+
+def _canonical_entity_key(raw: str) -> str:
+    """Normalize an entity name by stripping whitespace, footnote marks, and case."""
+    cleaned = raw.replace("\xa0", " ").replace("#", "").replace("*", "")
+    return " ".join(cleaned.split()).lower()
+
+
+def _count_nbsp_in_row(row: Sequence[object]) -> int:
+    """Count cells containing non-breaking space characters in a worksheet row."""
+    return sum(1 for cell in row if isinstance(cell, str) and "\xa0" in cell)
+
+
 def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> NpciSheetProfile:
     """Profile a single openpyxl worksheet's row stream in one read-only pass."""
     banner_parts: list[str] = []
@@ -275,13 +459,15 @@ def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> N
     sub_header_row_index: int | None = None
     header_raw: list[object] = []
     sub_header_raw: list[object] | None = None
-    data_row_count = 0
+    data_rows: list[list[object]] = []
     awaiting_sub_header = False
+    nbsp_count = 0
 
     for excel_row_idx, raw_row in enumerate(rows, start=1):
         trimmed = _trim_row(raw_row)
         if not trimmed:
             continue
+        nbsp_count += _count_nbsp_in_row(trimmed)
 
         if header_row_index == 0:
             non_empty = [c for c in trimmed if not _is_empty_cell(c)]
@@ -293,29 +479,83 @@ def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> N
                 header_raw = trimmed
                 awaiting_sub_header = True
                 continue
-            # Fallback if table starts without a multi-column text header.
             header_row_index = excel_row_idx
             header_raw = trimmed
             continue
 
         if awaiting_sub_header:
             awaiting_sub_header = False
-            if excel_row_idx == header_row_index + 1 and _looks_like_sub_header(header_raw, trimmed):
+            if excel_row_idx == header_row_index + 1 and _looks_like_sub_header(
+                header_raw, trimmed
+            ):
                 sub_header_row_index = excel_row_idx
                 sub_header_raw = trimmed
                 continue
 
-        data_row_count += 1
+        data_rows.append(trimmed)
 
     columns = _combine_header_rows(header_raw, sub_header_raw) if header_row_index > 0 else ()
+    pct_indices = _detect_pct_col_indices(columns)
+    entity_idx = _detect_entity_col_index(columns)
+
+    pct_float_count = 0
+    pct_string_count = 0
+    comma_num_count = 0
+    dash_count = 0
+    double_space_entity_count = 0
+    entity_values_seen: list[str] = []
+    normalized_rows: list[list[str]] = []
+
+    for row in data_rows:
+        norm_row: list[str] = []
+        for col_idx, cell in enumerate(row):
+            norm_row.append(_normalize_cell_for_hash(cell))
+            if col_idx in pct_indices:
+                if isinstance(cell, float) and not isinstance(cell, bool):
+                    pct_float_count += 1
+                elif isinstance(cell, str) and _PCT_TEXT_RE.fullmatch(_clean_cell_text(cell)):
+                    pct_string_count += 1
+            if isinstance(cell, str):
+                text = _clean_cell_text(cell)
+                if _COMMA_NUMBER_RE.fullmatch(text):
+                    comma_num_count += 1
+                elif _DASH_PLACEHOLDER_RE.fullmatch(text):
+                    dash_count += 1
+        while norm_row and norm_row[-1] == "":
+            norm_row.pop()
+        normalized_rows.append(norm_row)
+
+        if entity_idx is not None and entity_idx < len(row):
+            raw_entity = row[entity_idx]
+            if isinstance(raw_entity, str) and raw_entity.strip():
+                if "  " in raw_entity.replace("\xa0", " ").strip():
+                    double_space_entity_count += 1
+                entity_values_seen.append(_clean_cell_text(raw_entity))
+
+    content_hash = ""
+    if normalized_rows:
+        payload = json.dumps(normalized_rows, ensure_ascii=False, separators=(",", ":"))
+        content_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    hygiene = CellHygieneStats(
+        pct_float_count=pct_float_count,
+        pct_string_count=pct_string_count,
+        comma_numeric_string_count=comma_num_count,
+        dash_placeholder_count=dash_count,
+        nbsp_cell_count=nbsp_count,
+        double_space_entity_count=double_space_entity_count,
+    )
     title_banner = " | ".join(banner_parts) if banner_parts else None
     return NpciSheetProfile(
         sheet_name=sheet_name,
         header_row_index=header_row_index,
         sub_header_row_index=sub_header_row_index,
         columns=columns,
-        data_row_count=data_row_count,
+        data_row_count=len(data_rows),
         title_banner=title_banner,
+        content_hash=content_hash,
+        hygiene=hygiene,
+        entity_values=tuple(dict.fromkeys(entity_values_seen)),
     )
 
 
@@ -336,13 +576,38 @@ def _extract_series_and_month(stem: str) -> tuple[str, str | None]:
     return stem, None
 
 
+def _parse_month_number(label: str | None) -> int | None:
+    """Extract numeric month (1..12) from a YYYY-Mon label."""
+    if not label or "-" not in label:
+        return None
+    mon_part = label.split("-", 1)[1].lower()
+    if mon_part.isdigit():
+        num = int(mon_part)
+        return num if 1 <= num <= 12 else None
+    return _MONTH_ORDER.get(mon_part) or _MONTH_ORDER.get(mon_part[:3])
+
+
+def _extract_banner_month(banner: str | None) -> tuple[int, str] | None:
+    """Extract (month_number, raw_match) from an NPCI title banner if present."""
+    if not banner:
+        return None
+    match = _BANNER_MONTH_RE.search(banner)
+    if not match:
+        return None
+    month_name = match.group(1).lower()
+    month_num = _MONTH_ORDER.get(month_name) or _MONTH_ORDER.get(month_name[:3])
+    if month_num is None:
+        return None
+    return month_num, match.group(0)
+
+
 def _month_sort_key(file_profile: NpciFileProfile) -> tuple[int, int, str]:
     """Sort monthly NPCI files chronologically when month tokens exist."""
     label = file_profile.month_label or ""
     parts = label.split("-")
     if len(parts) == 2 and parts[0].isdigit():
         year = int(parts[0])
-        mon = _MONTH_ORDER.get(parts[1][:3].lower(), 99)
+        mon = _parse_month_number(label) or 99
         return (year, mon, file_profile.filename)
     return (9999, 99, file_profile.filename)
 
@@ -358,12 +623,19 @@ def profile_npci_workbook(path: Path, subfolder: str) -> NpciFileProfile:
     finally:
         wb.close()
     series, month_label = _extract_series_and_month(path.stem)
+    non_empty_hashes = [s.content_hash for s in sheets if s.content_hash]
+    workbook_hash = (
+        hashlib.sha256("|".join(non_empty_hashes).encode("utf-8")).hexdigest()
+        if non_empty_hashes
+        else ""
+    )
     return NpciFileProfile(
         subfolder=subfolder,
         series=series,
         month_label=month_label,
         filename=path.name,
         sheets=sheets,
+        content_hash=workbook_hash,
     )
 
 
@@ -389,7 +661,7 @@ def _detect_series_anomalies(
     series: str,
     series_files: Sequence[NpciFileProfile],
 ) -> list[NpciAnomaly]:
-    """Compare monthly workbooks inside a single NPCI series for schema, sheet, or row drift."""
+    """Compare monthly workbooks inside a single NPCI series for schema, banner, or format drift."""
     anomalies: list[NpciAnomaly] = []
     if not series_files:
         return anomalies
@@ -400,6 +672,23 @@ def _detect_series_anomalies(
 
     row_counts = [sum(s.data_row_count for s in f.sheets) for f in series_files]
     median_rows = statistics.median(row_counts) if row_counts else 0.0
+
+    # Track percentage representation across the series to spot float-vs-string drift.
+    pct_modes: dict[str, str] = {}
+    for file_prof in series_files:
+        tot_float = sum(s.hygiene.pct_float_count for s in file_prof.sheets)
+        tot_str = sum(s.hygiene.pct_string_count for s in file_prof.sheets)
+        if tot_float > 0 and tot_str > 0:
+            pct_modes[file_prof.filename] = "mixed"
+        elif tot_float > 0:
+            pct_modes[file_prof.filename] = "decimal_float"
+        elif tot_str > 0:
+            pct_modes[file_prof.filename] = "percent_string"
+    distinct_pct_modes = set(pct_modes.values())
+    majority_pct_mode: str | None = None
+    if len(distinct_pct_modes) > 1 or "mixed" in distinct_pct_modes:
+        mode_counts = Counter(m for m in pct_modes.values() if m != "mixed")
+        majority_pct_mode = mode_counts.most_common(1)[0][0] if mode_counts else "percent_string"
 
     for file_prof, total_rows in zip(series_files, row_counts, strict=True):
         if not file_prof.sheets:
@@ -425,8 +714,9 @@ def _detect_series_anomalies(
                     filename=file_prof.filename,
                     kind="sheet_mismatch",
                     detail=(
-                        f"Expected sheets {list(baseline_sheet_names)}, found {list(file_sheet_names)} "
-                        f"(missing={missing_sheets}, extra={extra_sheets})."
+                        f"Expected sheets {list(baseline_sheet_names)}, found "
+                        f"{list(file_sheet_names)} (missing={missing_sheets}, "
+                        f"extra={extra_sheets})."
                     ),
                 )
             )
@@ -444,8 +734,9 @@ def _detect_series_anomalies(
                         filename=file_prof.filename,
                         kind="header_row_mismatch",
                         detail=(
-                            f"Header row ({primary.header_row_index}, sub={primary.sub_header_row_index}) "
-                            f"differs from baseline ({baseline_primary.header_row_index}, "
+                            f"Header row ({primary.header_row_index}, "
+                            f"sub={primary.sub_header_row_index}) differs from baseline "
+                            f"({baseline_primary.header_row_index}, "
                             f"sub={baseline_primary.sub_header_row_index})."
                         ),
                     )
@@ -462,27 +753,136 @@ def _detect_series_anomalies(
                         kind="column_mismatch",
                         detail=(
                             f"Column schema differs ({len(primary.columns)} cols vs baseline "
-                            f"{len(baseline_primary.columns)}): missing={missing_cols}, added={added_cols}."
+                            f"{len(baseline_primary.columns)}): missing={missing_cols}, "
+                            f"added={added_cols}."
                         ),
                     )
                 )
 
-        if total_rows == 0 or (median_rows > 0 and abs(total_rows - median_rows) / median_rows > 0.25):
+        if total_rows == 0 or (
+            median_rows > 0 and abs(total_rows - median_rows) / median_rows > 0.25
+        ):
             anomalies.append(
                 NpciAnomaly(
                     subfolder=subfolder,
                     series=series,
                     filename=file_prof.filename,
                     kind="row_count_anomaly",
-                    detail=f"Total data rows={total_rows} deviates from series median={median_rows:.1f}.",
+                    detail=(
+                        f"Total data rows={total_rows} deviates from series "
+                        f"median={median_rows:.1f}."
+                    ),
+                )
+            )
+
+        expected_mon = _parse_month_number(file_prof.month_label)
+        banner_mon = _extract_banner_month(primary.title_banner)
+        if expected_mon is not None and banner_mon is not None and banner_mon[0] != expected_mon:
+            anomalies.append(
+                NpciAnomaly(
+                    subfolder=subfolder,
+                    series=series,
+                    filename=file_prof.filename,
+                    kind="banner_month_mismatch",
+                    detail=(
+                        f"Filename indicates {file_prof.month_label} but Row 1 banner says "
+                        f"'{banner_mon[1]}' (full banner: '{primary.title_banner}')."
+                    ),
+                )
+            )
+
+        file_pct_mode = pct_modes.get(file_prof.filename)
+        if majority_pct_mode is not None and file_pct_mode in {"mixed", "decimal_float"}:
+            if file_pct_mode != majority_pct_mode or file_pct_mode == "mixed":
+                anomalies.append(
+                    NpciAnomaly(
+                        subfolder=subfolder,
+                        series=series,
+                        filename=file_prof.filename,
+                        kind="mixed_pct_format",
+                        detail=(
+                            f"Percentage columns use '{file_pct_mode}' while series majority uses "
+                            f"'{majority_pct_mode}'."
+                        ),
+                    )
+                )
+
+        tot_comma = sum(s.hygiene.comma_numeric_string_count for s in file_prof.sheets)
+        tot_dash = sum(s.hygiene.dash_placeholder_count for s in file_prof.sheets)
+        tot_nbsp = sum(s.hygiene.nbsp_cell_count for s in file_prof.sheets)
+        tot_dbl_sp = sum(s.hygiene.double_space_entity_count for s in file_prof.sheets)
+        if tot_comma > 0 or tot_dash > 0 or tot_nbsp > 0 or tot_dbl_sp > 0:
+            parts: list[str] = []
+            if tot_comma > 0:
+                parts.append(f"comma_numeric_strings={tot_comma}")
+            if tot_dash > 0:
+                parts.append(f"dash_placeholders={tot_dash}")
+            if tot_nbsp > 0:
+                parts.append(f"nbsp_cells={tot_nbsp}")
+            if tot_dbl_sp > 0:
+                parts.append(f"double_space_entities={tot_dbl_sp}")
+            anomalies.append(
+                NpciAnomaly(
+                    subfolder=subfolder,
+                    series=series,
+                    filename=file_prof.filename,
+                    kind="cell_hygiene",
+                    detail="Formatting hygiene flags: " + ", ".join(parts) + ".",
                 )
             )
 
     return anomalies
 
 
+def _detect_subfolder_duplicates(
+    subfolder: str,
+    files: Sequence[NpciFileProfile],
+) -> list[NpciAnomaly]:
+    """Flag files within the same NPCI subfolder sharing identical normalized row hashes."""
+    by_hash: dict[str, list[NpciFileProfile]] = {}
+    for fp in files:
+        if fp.content_hash:
+            by_hash.setdefault(fp.content_hash, []).append(fp)
+
+    anomalies: list[NpciAnomaly] = []
+    for digest, group in by_hash.items():
+        if len(group) < 2:
+            continue
+        names = [f.filename for f in group]
+        anomalies.append(
+            NpciAnomaly(
+                subfolder=subfolder,
+                series=", ".join(sorted({f.series for f in group})),
+                filename=", ".join(names),
+                kind="duplicate_content",
+                detail=(
+                    f"Identical normalized row values across {len(group)} files "
+                    f"(sha256={digest[:12]}...): {names}."
+                ),
+            )
+        )
+    return anomalies
+
+
+def _detect_entity_variants(files: Sequence[NpciFileProfile]) -> tuple[NpciEntityVariant, ...]:
+    """Collect entity spellings that collapse to the same normalized key across a subfolder."""
+    grouped: dict[str, set[str]] = {}
+    for fp in files:
+        for sheet in fp.sheets:
+            for entity in sheet.entity_values:
+                key = _canonical_entity_key(entity)
+                if key:
+                    grouped.setdefault(key, set()).add(entity)
+    variants = [
+        NpciEntityVariant(canonical_key=key, variants=tuple(sorted(spellings)))
+        for key, spellings in sorted(grouped.items())
+        if len(spellings) > 1
+    ]
+    return tuple(variants)
+
+
 def profile_npci_directory(npci_dir: Path) -> tuple[NpciSubfolderSummary, ...]:
-    """Scan all 4 NPCI subfolders, profile every .xlsx workbook, and compare schemas."""
+    """Scan all 4 NPCI subfolders, profile every .xlsx workbook, and run deep audits."""
     summaries: list[NpciSubfolderSummary] = []
     for subfolder in NPCI_SUBFOLDERS:
         subdir = npci_dir / subfolder
@@ -503,11 +903,14 @@ def profile_npci_directory(npci_dir: Path) -> tuple[NpciSubfolderSummary, ...]:
             ordered_files.extend(series_files)
             anomalies.extend(_detect_series_anomalies(subfolder, series, series_files))
 
+        anomalies.extend(_detect_subfolder_duplicates(subfolder, ordered_files))
+        entity_variants = _detect_entity_variants(ordered_files)
         summaries.append(
             NpciSubfolderSummary(
                 subfolder=subfolder,
                 files=tuple(ordered_files),
                 anomalies=tuple(anomalies),
+                entity_variants=entity_variants,
             )
         )
     return tuple(summaries)
@@ -526,14 +929,35 @@ def _collect_column_null_counts(
     col_names = list(rel.columns)
     col_types = [str(dtype) for dtype in rel.types]
     if row_count == 0 or not col_names:
-        return tuple(ColumnStats(name=n, dtype=t, null_count=0) for n, t in zip(col_names, col_types, strict=True))
+        return tuple(
+            ColumnStats(name=n, dtype=t, null_count=0)
+            for n, t in zip(col_names, col_types, strict=True)
+        )
 
-    aggrs = [FunctionExpression("count", ColumnExpression(name)).alias(f"nn_{idx}") for idx, name in enumerate(col_names)]
+    aggrs = [
+        FunctionExpression("count", ColumnExpression(name)).alias(f"nn_{idx}")
+        for idx, name in enumerate(col_names)
+    ]
     non_null_row = rel.aggregate(aggrs).fetchall()[0]
     return tuple(
         ColumnStats(name=name, dtype=dtype, null_count=int(row_count - int(non_null)))
         for name, dtype, non_null in zip(col_names, col_types, non_null_row, strict=True)
     )
+
+
+def _classify_paysim_column(name: str) -> str:
+    """Assign each PaySim column to its strict modeling disposition category."""
+    if name in LEAKY_PAYSIM_COLUMNS:
+        return "DROP_LEAKY_BALANCE"
+    if name in PAYSIM_RULE_FLAG_COLUMNS:
+        return "DROP_RULE_FLAG"
+    if name in PAYSIM_ENTITY_ID_COLUMNS:
+        return "ENTITY_ID"
+    if name in PAYSIM_TARGET_COLUMNS:
+        return "TARGET"
+    if name in PAYSIM_BEHAVIORAL_COLUMNS:
+        return "BEHAVIORAL_FEATURE"
+    return "REVIEW_UNKNOWN"
 
 
 def profile_paysim_csv(csv_path: Path) -> PaySimProfile:
@@ -568,6 +992,42 @@ def profile_paysim_csv(csv_path: Path) -> PaySimProfile:
             ).fetchall()[0]
             fraud_count = int(fraud_row[0] or 0)
             fraud_rate_pct = float(fraud_row[1] or 0.0) * 100.0
+
+        flagged_fraud_count = 0
+        flagged_fraud_overlap_count = 0
+        if "isFlaggedFraud" in col_set and row_count > 0:
+            flagged_fraud_count = int(
+                rel.filter(ColumnExpression("isFlaggedFraud") == ConstantExpression(1))
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
+            )
+            if "isFraud" in col_set:
+                flagged_fraud_overlap_count = int(
+                    rel.filter(
+                        (ColumnExpression("isFlaggedFraud") == ConstantExpression(1))
+                        & (ColumnExpression("isFraud") == ConstantExpression(1))
+                    )
+                    .aggregate([FunctionExpression("count")])
+                    .fetchall()[0][0]
+                )
+
+        zero_amount_count = 0
+        zero_amount_fraud_count = 0
+        if "amount" in col_set and row_count > 0:
+            zero_amount_count = int(
+                rel.filter(ColumnExpression("amount") == ConstantExpression(0.0))
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
+            )
+            if "isFraud" in col_set:
+                zero_amount_fraud_count = int(
+                    rel.filter(
+                        (ColumnExpression("amount") == ConstantExpression(0.0))
+                        & (ColumnExpression("isFraud") == ConstantExpression(1))
+                    )
+                    .aggregate([FunctionExpression("count")])
+                    .fetchall()[0][0]
+                )
 
         type_breakdown: list[PaySimTypeBreakdown] = []
         if "type" in col_set and row_count > 0:
@@ -608,6 +1068,10 @@ def profile_paysim_csv(csv_path: Path) -> PaySimProfile:
             type_breakdown=tuple(type_breakdown),
             leaky_columns_present=leaky_present,
             leaky_columns_missing=leaky_missing,
+            flagged_fraud_count=flagged_fraud_count,
+            flagged_fraud_overlap_count=flagged_fraud_overlap_count,
+            zero_amount_count=zero_amount_count,
+            zero_amount_fraud_count=zero_amount_fraud_count,
         )
     finally:
         conn.close()
@@ -647,7 +1111,64 @@ def _detect_rto_status_column(columns: set[str]) -> str | None:
     return None
 
 
-def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
+def _parse_iso_datetime(raw: str | None) -> datetime | None:
+    """Parse DuckDB date or timestamp string into a datetime object."""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _detect_cod_type_warnings(columns: Sequence[ColumnStats]) -> tuple[str, ...]:
+    """Flag columns whose DuckDB-inferred type conflicts with naming conventions."""
+    warnings: list[str] = []
+    for col in columns:
+        lower = col.name.lower()
+        if (lower.startswith("is_") or lower.startswith("has_")) and col.dtype != "BOOLEAN":
+            warnings.append(
+                f"`{col.name}` inferred as `{col.dtype}` instead of `BOOLEAN` "
+                f"(null_count={col.null_count:,})."
+            )
+        elif (lower.endswith("_date") or lower.endswith("_datetime")) and (
+            col.dtype not in _DATE_DTYPES
+        ):
+            warnings.append(
+                f"`{col.name}` inferred as `{col.dtype}` instead of a temporal date/timestamp type."
+            )
+    return tuple(warnings)
+
+
+def _detect_right_censoring(date_ranges: Sequence[DateRangeSummary]) -> str | None:
+    """Flag right-censoring when delivered_datetime exceeds order_datetime max."""
+    by_name = {dr.column_name: dr for dr in date_ranges}
+    order_dr = by_name.get("order_datetime")
+    delivered_dr = by_name.get("delivered_datetime")
+    if order_dr is None or delivered_dr is None:
+        return None
+    order_max = _parse_iso_datetime(order_dr.max_value)
+    delivered_max = _parse_iso_datetime(delivered_dr.max_value)
+    if order_max is None or delivered_max is None or delivered_max <= order_max:
+        return None
+    ret_dr = by_name.get("return_requested_date")
+    ret_note = (
+        f" while `return_requested_date` max is `{ret_dr.max_value}`"
+        if ret_dr is not None and ret_dr.max_value is not None
+        else ""
+    )
+    return (
+        f"Right-censoring detected: `delivered_datetime` max (`{delivered_dr.max_value}`) exceeds "
+        f"`order_datetime` max (`{order_dr.max_value}`){ret_note}. Late-period orders lack a "
+        "complete post-delivery return/RTO maturity window."
+    )
+
+
+def profile_cod_rto_csv(
+    csv_path: Path,
+    top_k: int = 6,
+    full_display_threshold: int = _DEFAULT_FULL_CATEGORICAL_THRESHOLD,
+) -> CodRtoProfile:
     """Profile India E-Commerce Orders & Returns CSV using DuckDB's streaming relation API."""
     conn = duckdb.connect(":memory:")
     try:
@@ -659,14 +1180,36 @@ def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
         distinct_orders: int | None = None
         if "order_id" in col_set:
             distinct_orders = int(
-                rel.select(ColumnExpression("order_id")).distinct().aggregate([FunctionExpression("count")]).fetchall()[0][0]
+                rel.select(ColumnExpression("order_id"))
+                .distinct()
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
             )
 
         distinct_customers: int | None = None
         if "customer_id" in col_set:
             distinct_customers = int(
-                rel.select(ColumnExpression("customer_id")).distinct().aggregate([FunctionExpression("count")]).fetchall()[0][0]
+                rel.select(ColumnExpression("customer_id"))
+                .distinct()
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
             )
+
+        order_status_breakdown: list[tuple[str, int]] = []
+        if "order_id" in col_set and "order_status" in col_set and row_count > 0:
+            rows = (
+                rel.select(ColumnExpression("order_id"), ColumnExpression("order_status"))
+                .distinct()
+                .aggregate(
+                    [ColumnExpression("order_status"), FunctionExpression("count").alias("cnt")],
+                    group_expr=_quote_ident("order_status"),
+                )
+                .sort("cnt DESC")
+                .fetchall()
+            )
+            order_status_breakdown = [
+                (("NULL" if r[0] is None else str(r[0])), int(r[1])) for r in rows
+            ]
 
         date_ranges: list[DateRangeSummary] = []
         for col in col_stats:
@@ -691,23 +1234,31 @@ def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
             if not _is_categorical_profile_column(col.name, col.dtype):
                 continue
             distinct_count = int(
-                rel.select(ColumnExpression(col.name)).distinct().aggregate([FunctionExpression("count")]).fetchall()[0][0]
+                rel.select(ColumnExpression(col.name))
+                .distinct()
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
             )
+            limit_val = distinct_count if distinct_count <= full_display_threshold else top_k
+            truncated = distinct_count > full_display_threshold
             top_rows = (
                 rel.aggregate(
                     [ColumnExpression(col.name), FunctionExpression("count").alias("cnt")],
                     group_expr=_quote_ident(col.name),
                 )
                 .sort("cnt DESC")
-                .limit(top_k)
+                .limit(limit_val)
                 .fetchall()
             )
-            top_values = tuple((("NULL" if r[0] is None else str(r[0])), int(r[1])) for r in top_rows)
+            top_values = tuple(
+                (("NULL" if r[0] is None else str(r[0])), int(r[1])) for r in top_rows
+            )
             categorical_summaries.append(
                 CategoricalColumnSummary(
                     column_name=col.name,
                     distinct_count=distinct_count,
                     top_values=top_values,
+                    truncated=truncated,
                 )
             )
 
@@ -715,20 +1266,53 @@ def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
         payment_col = _detect_payment_column(col_set)
         rto_status_col = _detect_rto_status_column(col_set)
 
+        status_return_crosstab: list[StatusReturnCrossTabRow] = []
+        if "order_status" in col_set and return_col is not None and row_count > 0:
+            has_return_status = "return_status" in col_set
+            group_cols = ["order_status", return_col]
+            aggr_cols = [ColumnExpression("order_status"), ColumnExpression(return_col)]
+            if has_return_status:
+                group_cols.append("return_status")
+                aggr_cols.append(ColumnExpression("return_status"))
+            aggr_cols.append(FunctionExpression("count").alias("cnt"))
+            group_expr = ", ".join(_quote_ident(c) for c in group_cols)
+            xtab_rows = (
+                rel.aggregate(aggr_cols, group_expr=group_expr)
+                .sort(f"{_quote_ident('order_status')}, cnt DESC")
+                .fetchall()
+            )
+            for r in xtab_rows:
+                status_return_crosstab.append(
+                    StatusReturnCrossTabRow(
+                        order_status="NULL" if r[0] is None else str(r[0]),
+                        is_returned="NULL" if r[1] is None else str(r[1]),
+                        return_status=(
+                            ("NULL" if r[2] is None else str(r[2])) if has_return_status else None
+                        ),
+                        row_count=int(r[3] if has_return_status else r[2]),
+                    )
+                )
+
         overall_return_count: int | None = None
         overall_return_rate_pct: float | None = None
         if return_col is not None and row_count > 0:
-            ret_val = rel.filter(ColumnExpression(return_col) == ConstantExpression(True)).aggregate(
-                [FunctionExpression("count")]
-            ).fetchall()[0][0]
+            ret_val = (
+                rel.filter(ColumnExpression(return_col) == ConstantExpression(True))
+                .aggregate([FunctionExpression("count")])
+                .fetchall()[0][0]
+            )
             overall_return_count = int(ret_val or 0)
             overall_return_rate_pct = (overall_return_count / row_count) * 100.0
 
         overall_rto_count: int | None = None
         overall_rto_rate_pct: float | None = None
         if rto_status_col is not None and row_count > 0:
-            rto_filter = FunctionExpression("starts_with", ColumnExpression(rto_status_col), ConstantExpression("RTO"))
-            rto_val = rel.filter(rto_filter).aggregate([FunctionExpression("count")]).fetchall()[0][0]
+            rto_filter = FunctionExpression(
+                "starts_with", ColumnExpression(rto_status_col), ConstantExpression("RTO")
+            )
+            rto_val = rel.filter(rto_filter).aggregate([FunctionExpression("count")]).fetchall()[0][
+                0
+            ]
             overall_rto_count = int(rto_val or 0)
             overall_rto_rate_pct = (overall_rto_count / row_count) * 100.0
 
@@ -777,9 +1361,19 @@ def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
                         returned_count=pm_ret,
                         returned_rate_pct=(pm_ret / pm_total) * 100.0 if pm_total > 0 else 0.0,
                         rto_count=pm_rto,
-                        rto_rate_pct=((pm_rto / pm_total) * 100.0 if (pm_rto is not None and pm_total > 0) else None),
+                        rto_rate_pct=(
+                            (pm_rto / pm_total) * 100.0
+                            if (pm_rto is not None and pm_total > 0)
+                            else None
+                        ),
                     )
                 )
+
+        right_censoring_warning = _detect_right_censoring(date_ranges)
+        type_warnings = _detect_cod_type_warnings(col_stats)
+        post_checkout_columns = tuple(
+            col.name for col in col_stats if col.name in POST_CHECKOUT_COD_COLUMNS
+        )
 
         return CodRtoProfile(
             file_path=csv_path.as_posix(),
@@ -794,6 +1388,11 @@ def profile_cod_rto_csv(csv_path: Path, top_k: int = 6) -> CodRtoProfile:
             overall_rto_count=overall_rto_count,
             overall_rto_rate_pct=overall_rto_rate_pct,
             payment_breakdowns=tuple(payment_breakdowns),
+            order_status_breakdown=tuple(order_status_breakdown),
+            status_return_crosstab=tuple(status_return_crosstab),
+            right_censoring_warning=right_censoring_warning,
+            type_warnings=type_warnings,
+            post_checkout_columns=post_checkout_columns,
         )
     finally:
         conn.close()
@@ -805,12 +1404,12 @@ def profile_raw_data(raw_dir: Path) -> DataProfileReport:
     npci_summaries = profile_npci_directory(npci_dir) if npci_dir.is_dir() else ()
 
     paysim_dir = raw_dir / "paysim"
-    paysim_csv = sorted(paysim_dir.glob("*.csv"))[0] if paysim_dir.is_dir() and list(paysim_dir.glob("*.csv")) else None
-    paysim_profile = profile_paysim_csv(paysim_csv) if paysim_csv is not None else None
+    paysim_csvs = sorted(paysim_dir.glob("*.csv")) if paysim_dir.is_dir() else []
+    paysim_profile = profile_paysim_csv(paysim_csvs[0]) if paysim_csvs else None
 
     cod_dir = raw_dir / "cod_rto"
-    cod_csv = sorted(cod_dir.glob("*.csv"))[0] if cod_dir.is_dir() and list(cod_dir.glob("*.csv")) else None
-    cod_profile = profile_cod_rto_csv(cod_csv) if cod_csv is not None else None
+    cod_csvs = sorted(cod_dir.glob("*.csv")) if cod_dir.is_dir() else []
+    cod_profile = profile_cod_rto_csv(cod_csvs[0]) if cod_csvs else None
 
     return DataProfileReport(
         npci_subfolders=npci_summaries,
@@ -833,7 +1432,7 @@ def _render_npci_markdown(subfolders: Sequence[NpciSubfolderSummary]) -> list[st
         "",
         f"- **Subfolders scanned:** {len(subfolders)}",
         f"- **Total `.xlsx` files profiled:** {total_files}",
-        f"- **Total schema/sheet/row anomalies detected:** {total_anomalies}",
+        f"- **Total anomalies & hygiene flags detected:** {total_anomalies}",
         "",
     ]
 
@@ -845,9 +1444,13 @@ def _render_npci_markdown(subfolders: Sequence[NpciSubfolderSummary]) -> list[st
             lines.append("")
             continue
 
-        lines.append("| File | Series | Month | Sheets | Header Row(s) | Cols | Data Rows | Exact Column Names |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- |")
+        lines.append(
+            "| File | Series | Month | Sheets | Header Row(s) | Cols | Data Rows | "
+            "Hash (12) | Exact Column Names |"
+        )
+        lines.append("| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- |")
         for fp in summary.files:
+            short_hash = fp.content_hash[:12] if fp.content_hash else "-"
             for sheet in fp.sheets:
                 hdr = (
                     f"{sheet.header_row_index}-{sheet.sub_header_row_index}"
@@ -859,18 +1462,37 @@ def _render_npci_markdown(subfolders: Sequence[NpciSubfolderSummary]) -> list[st
                 lines.append(
                     f"| `{_escape_md(fp.filename)}` | `{_escape_md(fp.series)}` | "
                     f"{fp.month_label or '-'} | `{sheets_str}` | {hdr} | "
-                    f"{len(sheet.columns)} | {sheet.data_row_count:,} | {cols_str} |"
+                    f"{len(sheet.columns)} | {sheet.data_row_count:,} | `{short_hash}` | "
+                    f"{cols_str} |"
                 )
         lines.append("")
 
-        lines.append("**Cross-Month Schema & Anomaly Check:**")
+        lines.append("**Cross-Month Schema, Duplicate, Banner & Hygiene Audit:**")
         if summary.anomalies:
             for anomaly in summary.anomalies:
                 lines.append(
-                    f"- **[{anomaly.kind.upper()}]** `{anomaly.filename}` (`{anomaly.series}`): {anomaly.detail}"
+                    f"- **[{anomaly.kind.upper()}]** `{anomaly.filename}` "
+                    f"(`{anomaly.series}`): {anomaly.detail}"
                 )
         else:
-            lines.append("- No column mismatches, missing sheets, or anomalous row counts detected within each series.")
+            lines.append(
+                "- No schema, sheet, duplicate, banner, hygiene, or row-count anomalies detected."
+            )
+
+        if summary.entity_variants:
+            max_show = 15
+            shown = summary.entity_variants[:max_show]
+            lines.append("")
+            lines.append(
+                f"**Entity Name Variants ({len(summary.entity_variants)} canonical group(s) "
+                f"with inconsistent spellings):**"
+            )
+            for ev in shown:
+                opts = ", ".join(f"`{_escape_md(v)}`" for v in ev.variants)
+                lines.append(f"- `{_escape_md(ev.canonical_key)}`: {opts}")
+            if len(summary.entity_variants) > max_show:
+                remaining = len(summary.entity_variants) - max_show
+                lines.append(f"- _...and {remaining} additional entity variant group(s)._")
         lines.append("")
     return lines
 
@@ -890,28 +1512,39 @@ def _render_paysim_markdown(paysim: PaySimProfile | None) -> list[str]:
             f"- **`step` range:** {paysim.step_min} to {paysim.step_max}",
             f"- **Overall `isFraud`:** {paysim.fraud_count:,} ({paysim.fraud_rate_pct:.4f}%)",
             "",
-            "### Leaky Balance Column Guardrail (`AGENTS.md` Section 5)",
+            "### Deep Data-Quality & Leakage Guardrails",
             (
-                f"- **Present & marked `DROP_BEFORE_TRAINING`:** "
-                + ", ".join(f"`{col}` (`DROP_BEFORE_TRAINING`)" for col in paysim.leaky_columns_present)
+                "- **Leaky balance columns (`DROP_LEAKY_BALANCE`):** "
+                + ", ".join(f"`{col}`" for col in paysim.leaky_columns_present)
                 if paysim.leaky_columns_present
                 else "- None of the 4 leaky balance columns detected."
+            ),
+            (
+                f"- **Rule flag (`isFlaggedFraud` -> `DROP_RULE_FLAG`):** "
+                f"{paysim.flagged_fraud_count:,} rows flagged "
+                f"({paysim.flagged_fraud_overlap_count:,} overlap with `isFraud=1`)."
+            ),
+            (
+                f"- **Zero-amount transactions (`amount == 0.0`):** "
+                f"{paysim.zero_amount_count:,} rows "
+                f"({paysim.zero_amount_fraud_count:,} with `isFraud=1`)."
             ),
         ]
     )
     if paysim.leaky_columns_missing:
-        lines.append("- **Not present in schema:** " + ", ".join(f"`{c}`" for c in paysim.leaky_columns_missing))
+        missing = ", ".join(f"`{c}`" for c in paysim.leaky_columns_missing)
+        lines.append(f"- **Leaky columns not present in schema:** {missing}")
     lines.extend(
         [
             "",
-            "### Schema & Null Counts",
+            "### Schema, Null Counts & Modeling Disposition",
             "",
             "| Column | DuckDB Type | Null Count | Modeling Disposition |",
             "| :--- | :--- | ---: | :--- |",
         ]
     )
     for col in paysim.columns:
-        disposition = "`DROP_BEFORE_TRAINING` (leaky simulator balance)" if col.name in LEAKY_PAYSIM_COLUMNS else "Candidate / Target / Entity"
+        disposition = f"`{_classify_paysim_column(col.name)}`"
         lines.append(f"| `{col.name}` | `{col.dtype}` | {col.null_count:,} | {disposition} |")
 
     lines.extend(
@@ -925,7 +1558,8 @@ def _render_paysim_markdown(paysim: PaySimProfile | None) -> list[str]:
     )
     for row in paysim.type_breakdown:
         lines.append(
-            f"| `{row.tx_type}` | {row.row_count:,} | {row.share_pct:.2f}% | {row.fraud_count:,} | {row.fraud_rate_pct:.4f}% |"
+            f"| `{row.tx_type}` | {row.row_count:,} | {row.share_pct:.2f}% | "
+            f"{row.fraud_count:,} | {row.fraud_rate_pct:.4f}% |"
         )
     lines.append("")
     return lines
@@ -945,25 +1579,89 @@ def _render_cod_rto_markdown(cod: CodRtoProfile | None) -> list[str]:
         ]
     )
     if cod.distinct_orders is not None:
-        lines.append(f"- **Distinct `order_id`:** {cod.distinct_orders:,}")
+        lines.append(f"- **Distinct `order_id` (order grain):** {cod.distinct_orders:,}")
     if cod.distinct_customers is not None:
         lines.append(f"- **Distinct `customer_id`:** {cod.distinct_customers:,}")
     if cod.overall_return_count is not None and cod.overall_return_rate_pct is not None:
-        lines.append(f"- **Overall `is_returned=True`:** {cod.overall_return_count:,} ({cod.overall_return_rate_pct:.2f}%)")
+        lines.append(
+            f"- **Overall `is_returned=True` (item level):** "
+            f"{cod.overall_return_count:,} ({cod.overall_return_rate_pct:.2f}%)"
+        )
     if cod.overall_rto_count is not None and cod.overall_rto_rate_pct is not None:
-        lines.append(f"- **Overall `RTO` (`Returned to Origin`):** {cod.overall_rto_count:,} ({cod.overall_rto_rate_pct:.2f}%)")
+        lines.append(
+            f"- **Overall `RTO` (item level):** "
+            f"{cod.overall_rto_count:,} ({cod.overall_rto_rate_pct:.2f}%)"
+        )
+
+    if cod.order_status_breakdown:
+        lines.extend(
+            [
+                "",
+                "### Order-Level Status Breakdown (`order_id` grain)",
+                "",
+                "| `order_status` | Distinct Orders |",
+                "| :--- | ---: |",
+            ]
+        )
+        for status_label, ord_cnt in cod.order_status_breakdown:
+            lines.append(f"| `{_escape_md(status_label)}` | {ord_cnt:,} |")
+
+    if cod.status_return_crosstab:
+        has_ret_status = any(row.return_status is not None for row in cod.status_return_crosstab)
+        lines.extend(["", "### Cross-Tab: `order_status` x `is_returned`", ""])
+        if has_ret_status:
+            lines.append("| `order_status` | `is_returned` | `return_status` | Item Rows |")
+            lines.append("| :--- | :--- | :--- | ---: |")
+            for row in cod.status_return_crosstab:
+                rs_label = row.return_status if row.return_status is not None else "NULL"
+                lines.append(
+                    f"| `{_escape_md(row.order_status)}` | `{row.is_returned}` | "
+                    f"`{_escape_md(rs_label)}` | {row.row_count:,} |"
+                )
+        else:
+            lines.append("| `order_status` | `is_returned` | Item Rows |")
+            lines.append("| :--- | :--- | ---: |")
+            for row in cod.status_return_crosstab:
+                lines.append(
+                    f"| `{_escape_md(row.order_status)}` | `{row.is_returned}` | "
+                    f"{row.row_count:,} |"
+                )
+
+    if cod.type_warnings or cod.right_censoring_warning:
+        lines.extend(["", "### Data-Quality & Leakage Warnings", ""])
+        if cod.right_censoring_warning:
+            lines.append(f"- **[RIGHT_CENSORING]** {cod.right_censoring_warning}")
+        for warn in cod.type_warnings:
+            lines.append(f"- **[UNEXPECTED_TYPE]** {warn}")
+
+    if cod.post_checkout_columns:
+        cols_list = ", ".join(f"`{c}`" for c in cod.post_checkout_columns)
+        lines.extend(
+            [
+                "",
+                "### Post-Checkout Columns (`EXCLUDE_FROM_CHECKOUT_INFERENCE`)",
+                "",
+                f"Must be excluded from checkout-time inference ({len(cod.post_checkout_columns)} "
+                f"columns): {cols_list}",
+            ]
+        )
 
     lines.extend(
         [
             "",
-            "### Schema & Null Counts",
+            "### Schema, Null Counts & Inference Disposition",
             "",
-            "| Column | DuckDB Type | Null Count |",
-            "| :--- | :--- | ---: |",
+            "| Column | DuckDB Type | Null Count | Checkout Inference Disposition |",
+            "| :--- | :--- | ---: | :--- |",
         ]
     )
     for col in cod.columns:
-        lines.append(f"| `{col.name}` | `{col.dtype}` | {col.null_count:,} |")
+        disposition = (
+            "`EXCLUDE_FROM_CHECKOUT_INFERENCE`"
+            if col.name in POST_CHECKOUT_COD_COLUMNS
+            else "Checkout-time candidate"
+        )
+        lines.append(f"| `{col.name}` | `{col.dtype}` | {col.null_count:,} | {disposition} |")
 
     if cod.date_ranges:
         lines.extend(
@@ -976,15 +1674,18 @@ def _render_cod_rto_markdown(cod: CodRtoProfile | None) -> list[str]:
             ]
         )
         for dr in cod.date_ranges:
-            lines.append(f"| `{dr.column_name}` | `{dr.dtype}` | `{dr.min_value}` | `{dr.max_value}` |")
+            lines.append(
+                f"| `{dr.column_name}` | `{dr.dtype}` | `{dr.min_value}` | `{dr.max_value}` |"
+            )
 
     if cod.payment_breakdowns:
         lines.extend(
             [
                 "",
-                "### Return & RTO Rate by Payment Method",
+                "### Return & RTO Rate by Payment Method (Item Level)",
                 "",
-                "| Payment Method | Rows | Returned (`is_returned`) | Return Rate % | RTO Count | RTO Rate % |",
+                "| Payment Method | Rows | Returned (`is_returned`) | Return Rate % | "
+                "RTO Count | RTO Rate % |",
                 "| :--- | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
@@ -992,8 +1693,8 @@ def _render_cod_rto_markdown(cod: CodRtoProfile | None) -> list[str]:
             rto_c = f"{pb.rto_count:,}" if pb.rto_count is not None else "-"
             rto_r = f"{pb.rto_rate_pct:.2f}%" if pb.rto_rate_pct is not None else "-"
             lines.append(
-                f"| `{_escape_md(pb.payment_method)}` | {pb.total_rows:,} | {pb.returned_count:,} | "
-                f"{pb.returned_rate_pct:.2f}% | {rto_c} | {rto_r} |"
+                f"| `{_escape_md(pb.payment_method)}` | {pb.total_rows:,} | "
+                f"{pb.returned_count:,} | {pb.returned_rate_pct:.2f}% | {rto_c} | {rto_r} |"
             )
 
     if cod.categorical_summaries:
@@ -1002,13 +1703,15 @@ def _render_cod_rto_markdown(cod: CodRtoProfile | None) -> list[str]:
                 "",
                 "### Categorical, Payment, Status & Return Columns",
                 "",
-                "| Column | Distinct Count | Top Values (Count) |",
+                "| Column | Distinct Count | Values (Count) |",
                 "| :--- | ---: | :--- |",
             ]
         )
         for cat in cod.categorical_summaries:
-            top_str = ", ".join(f"`{_escape_md(val)}` ({cnt:,})" for val, cnt in cat.top_values)
-            lines.append(f"| `{cat.column_name}` | {cat.distinct_count:,} | {top_str} |")
+            val_str = ", ".join(f"`{_escape_md(val)}` ({cnt:,})" for val, cnt in cat.top_values)
+            if cat.truncated:
+                val_str += f" _(top {len(cat.top_values)} of {cat.distinct_count})_"
+            lines.append(f"| `{cat.column_name}` | {cat.distinct_count:,} | {val_str} |")
 
     lines.append("")
     return lines
@@ -1039,7 +1742,9 @@ def write_data_profile_report(raw_dir: Path, output_path: Path) -> DataProfileRe
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the raw data profiler."""
-    parser = argparse.ArgumentParser(description="Profile raw NPCI, PaySim, and COD/RTO datasets (read-only).")
+    parser = argparse.ArgumentParser(
+        description="Profile raw NPCI, PaySim, and COD/RTO datasets (read-only)."
+    )
     parser.add_argument(
         "--raw-dir",
         type=Path,
