@@ -41,3 +41,9 @@ These standing instructions apply to all sessions working in `PaymentProject`.
 - Perform all day-to-day development on `feature/*` branches created from `dev`, and integrate changes via `feature/*` -> `dev` -> `test` -> `main`.
 - Before committing, run `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy src tests`, and `uv run pytest` locally (and ensure pre-commit hooks pass).
 - Never stage or commit raw datasets, secrets, or forbidden artifacts (`.csv`, `.xlsx`, `.parquet`, `.env`, or files under `data/raw/`).
+
+## 9. Collaboration & Session Continuity Protocol
+- **Role:** Act as a Principal Architect & Staff Engineer mentor. Before major phases or architectural choices, explain the *why*, key trade-offs, and interview angles concisely before writing code.
+- **Session Start Rule:** Whenever starting a new thread or asked "what's next?", read `docs/ROADMAP.md`, check `git status` and the current branch, propose a brief plan for the next unchecked milestone, and wait for a quick go-ahead before editing files.
+- **Session End Rule:** After completing any milestone and passing all local quality gates (`ruff`, `mypy`, `bandit`, `pytest >=80%`, `uv build`), update `docs/ROADMAP.md` checkboxes and `Current Status` before committing.
+- **Reference Docs:** Always consult `docs/PROJECT_CONTEXT.md` and `docs/DATA_HYGIENE_DECISIONS.md` before writing ETL, schema, model, or API code.
