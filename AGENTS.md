@@ -23,6 +23,9 @@ These standing instructions apply to all sessions working in `PaymentProject`.
 ## 5. Strict Data Hygiene
 - Treat `data/raw/` as strictly read-only. Never mutate or overwrite raw source datasets in place.
 - For PaySim, **ALWAYS** drop `oldbalanceOrg`, `newbalanceOrig`, `oldbalanceDest`, and `newbalanceDest` from model features to prevent simulator label leakage.
+- Quarantine upstream NPCI duplicate files (`chargebacks/2026-Oct` and `psp_performance/2026-Oct-Payer`) via content-hash checks in ETL; parse `report_month` strictly from filenames; normalize all NPCI rates to `[0.0, 1.0]` floats.
+- For PaySim, drop `isFlaggedFraud` alongside the 4 balance columns; build velocity/graph features on all transactions, then train/evaluate the ATO model on `TRANSFER` + `CASH_OUT`.
+- For COD/RTO, always aggregate to `order_id` grain before splitting/modeling, filter Pillar 3 training to COD orders with `y_rto = (order_status == 'RTO')`, enforce a strict checkout-time feature allowlist (zero post-order leakage), and apply a late-September right-censoring maturity cutoff.
 
 ## 6. ML & Latency Discipline
 - Evaluate imbalanced fraud models using **PR-AUC** and **Recall at strict `0.1%` FPR** (never raw accuracy).
