@@ -47,3 +47,10 @@ These standing instructions apply to all sessions working in `PaymentProject`.
 - **Session Start Rule:** Whenever starting a new thread or asked "what's next?", read `docs/ROADMAP.md`, check `git status` and the current branch, propose a brief plan for the next unchecked milestone, and wait for a quick go-ahead before editing files.
 - **Session End Rule:** After completing any milestone and passing all local quality gates (`ruff`, `mypy`, `bandit`, `pytest >=80%`, `uv build`), update `docs/ROADMAP.md` checkboxes and `Current Status` before committing.
 - **Reference Docs:** Always consult `docs/PROJECT_CONTEXT.md` and `docs/DATA_HYGIENE_DECISIONS.md` before writing ETL, schema, model, or API code.
+
+## 10. Teaching & Interview Learning Rules
+Before writing code for any new component or phase, always give a short **Learning Card**:
+1. **Plain English & Q1/Q2/Q3 Link:** Explain the idea with an everyday analogy and tie it to Q1 (COD), Q2 (Fraud), or Q3 (Gateway).
+2. **Clean Visual:** Include a simple left-to-right Mermaid diagram (`flowchart LR`) with short labels and zero overlapping arrows.
+3. **HLD & LLD Principle:** Name the exact HLD/LLD concept used and why it is crucial in payment backends.
+4. **Trade-Offs & 2026 Industry:** List crisp Pros vs. Cons and what top fintech teams are doing in 2026.
