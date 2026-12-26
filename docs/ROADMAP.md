@@ -1,9 +1,9 @@
 # PaymentProject — Living Roadmap
 
 ## Current Status
-- **Active Phase:** Phase 1 (Data Audit Sign-Off & Low-Level Design)
-- **Active Branch:** `dev` (latest merged commits: `dev` @ `72c84af`, `test` @ `07b9852`, `main` @ `673aca2`)
-- **Next Milestone:** Verify `CI - Dev` and `CI - Test` green on GitHub Actions (Phase 1A wrap-up), then author `docs/architecture/LLD.md` (Phase 1B).
+- **Active Phase:** Phase 2 (Canonical ETL & Leakage-Free Feature Pipelines)
+- **Active Branch:** `dev` (latest merged commits: `dev` @ `7df27f1`, `test` @ `be04567`, `main` @ `673aca2` prior to Phase 1B merge)
+- **Next Milestone:** Phase 2 Step 1 — NPCI Excel → Parquet ETL (`data/processed/npci/`) + duplicate quarantine manifest + CI-safe unit tests.
 
 ---
 
@@ -11,18 +11,18 @@
 - [x] Initialize `uv` + `src/` layout packaging (`hatchling`), `ruff`, `mypy` (strict), `bandit`, `pytest-cov`, and `pre-commit` hooks.
 - [x] Organize all 38 raw datasets under read-only `data/raw/` (`npci/`: 36 `.xlsx`, `paysim/`: 1 `.csv`, `cod_rto/`: 1 `.csv`) with `.gitignore` protection.
 - [x] Configure 4-stage Git & GitHub Actions pipeline (`ci-dev.yml`, `ci-test.yml`, `promote-prod.yml`), `production` environment approval gate, and `main` protection ruleset.
-- [x] Create permanent context docs (`docs/PROJECT_CONTEXT.md`, `docs/DATA_HYGIENE_DECISIONS.md`, `docs/ROADMAP.md`) and upgrade `AGENTS.md`. *(Pending commit via feature branch.)*
+- [x] Create permanent context docs (`docs/PROJECT_CONTEXT.md`, `docs/DATA_HYGIENE_DECISIONS.md`, `docs/ROADMAP.md`) and upgrade `AGENTS.md`.
 
-## Phase 1 — Deep Data Profiling & Low-Level Design `[IN PROGRESS]`
-- [ ] **1A — Deep Audit & CI Green Verification:**
+## Phase 1 — Deep Data Profiling & Low-Level Design `[DONE — Pending CI Tab Confirmation]`
+- [x] **1A — Deep Audit & Quality Gates:**
   - [x] Harden `src/payment_project/data/profiler.py` with NPCI normalized content-hash duplicates, banner-vs-filename checks, cell hygiene/entity variants, PaySim 5-way classification + `isFlaggedFraud` + `amount == 0.0`, and COD/RTO order grain + `order_status` × `is_returned` cross-tab + right-censoring + full categoricals (`<= 20`) + type/leakage warnings.
-  - [x] Regenerate `docs/data_profile.md`, expand CI-safe tests in `tests/test_profiler.py`, pass all local gates (`ruff`, `mypy`, `bandit`, `pytest` 87.36%, `uv build`), and push `dev` (`72c84af`) & `test` (`07b9852`).
-  - [ ] Confirm `CI - Dev (Fast Checks)` and `CI - Test (Rigorous Suite)` are green on GitHub Actions.
-- [ ] **1B — Low-Level Design (`docs/architecture/LLD.md`):**
-  - [ ] Define canonical Parquet schemas (NPCI, PaySim, COD/RTO).
-  - [ ] Define PostgreSQL DDL (canonical payment state machine, webhook idempotency locks, audit trails, delayed label stitching).
-  - [ ] Define Redis key schema & TTL design (1m/5m/1h bank SR, CUSUM state, UPI sliding-window velocity counters).
-  - [ ] Define webhook idempotency state machine and Pydantic v2 API contracts (`/v1/evaluate`, `/v1/webhooks/{provider}`).
+  - [x] Regenerate `docs/data_profile.md`, expand CI-safe tests in `tests/test_profiler.py`, pass all local gates (`ruff`, `mypy`, `bandit`, `pytest` 87.36%, `uv build`), and push `dev` & `test`.
+  - [ ] Confirm `CI - Dev (Fast Checks)` and `CI - Test (Rigorous Suite)` are green in GitHub Actions UI (`gh` CLI not installed locally).
+- [x] **1B — Low-Level Design (`docs/architecture/LLD.md`):**
+  - [x] Define canonical Parquet schemas (NPCI, PaySim, COD/RTO).
+  - [x] Define PostgreSQL DDL (canonical payment state machine, webhook idempotency locks, audit trails, delayed label stitching).
+  - [x] Define Redis key schema & TTL design (1m/5m/1h bank SR, CUSUM state, UPI sliding-window velocity counters).
+  - [x] Define webhook idempotency state machine and Pydantic v2 API contracts (`/v1/evaluate`, `/v1/webhooks/{provider}`).
 
 ## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[PENDING]`
 - [ ] Build DuckDB ETL (`data/raw/` → clean Parquet in `data/processed/`) with NPCI duplicate quarantine manifest, alias mapping, filename-based `report_month`, `[0.0, 1.0]` rate normalization, and entity canonicalization.
