@@ -146,6 +146,14 @@ class NpciSheetProfile:
 
 
 @dataclass(frozen=True)
+class ParsedNpciSheet:
+    """Combined sheet profile and extracted non-empty data rows from one streaming pass."""
+
+    profile: NpciSheetProfile
+    data_rows: tuple[tuple[object, ...], ...]
+
+
+@dataclass(frozen=True)
 class NpciFileProfile:
     """Profile metadata for a single NPCI Excel workbook."""
 
@@ -452,8 +460,8 @@ def _count_nbsp_in_row(row: Sequence[object]) -> int:
     return sum(1 for cell in row if isinstance(cell, str) and "\xa0" in cell)
 
 
-def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> NpciSheetProfile:
-    """Profile a single openpyxl worksheet's row stream in one read-only pass."""
+def parse_npci_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> ParsedNpciSheet:
+    """Parse header, normalized hash, hygiene stats, and data rows in one read-only pass."""
     banner_parts: list[str] = []
     header_row_index = 0
     sub_header_row_index: int | None = None
@@ -546,7 +554,7 @@ def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> N
         double_space_entity_count=double_space_entity_count,
     )
     title_banner = " | ".join(banner_parts) if banner_parts else None
-    return NpciSheetProfile(
+    profile = NpciSheetProfile(
         sheet_name=sheet_name,
         header_row_index=header_row_index,
         sub_header_row_index=sub_header_row_index,
@@ -557,6 +565,15 @@ def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> N
         hygiene=hygiene,
         entity_values=tuple(dict.fromkeys(entity_values_seen)),
     )
+    return ParsedNpciSheet(
+        profile=profile,
+        data_rows=tuple(tuple(row) for row in data_rows),
+    )
+
+
+def _profile_excel_sheet(rows: Iterable[Sequence[object]], sheet_name: str) -> NpciSheetProfile:
+    """Profile a single openpyxl worksheet's row stream in one read-only pass."""
+    return parse_npci_sheet(rows, sheet_name).profile
 
 
 def _extract_series_and_month(stem: str) -> tuple[str, str | None]:
