@@ -2,8 +2,8 @@
 
 ## Current Status
 - **Active Phase:** Phase 2 (Canonical ETL & Leakage-Free Feature Pipelines)
-- **Active Branch:** `dev` (latest merged commits: `dev` @ `7df27f1`, `test` @ `be04567`, `main` @ `673aca2` prior to Phase 1B merge)
-- **Next Milestone:** Phase 2 Step 1 — NPCI Excel → Parquet ETL (`data/processed/npci/`) + duplicate quarantine manifest + CI-safe unit tests.
+- **Active Branch:** `dev`
+- **Next Milestone:** Phase 2 Step 2 — PaySim all-transaction causal velocity & fan-in/fan-out graph feature pipeline (`Q2` Fraud).
 
 ---
 
@@ -24,8 +24,8 @@
   - [x] Define Redis key schema & TTL design (1m/5m/1h bank SR, CUSUM state, UPI sliding-window velocity counters).
   - [x] Define webhook idempotency state machine and Pydantic v2 API contracts (`/v1/evaluate`, `/v1/webhooks/{provider}`).
 
-## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[PENDING]`
-- [ ] Build DuckDB ETL (`data/raw/` → clean Parquet in `data/processed/`) with NPCI duplicate quarantine manifest, alias mapping, filename-based `report_month`, `[0.0, 1.0]` rate normalization, and entity canonicalization.
+## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[IN PROGRESS]`
+- [x] Build DuckDB ETL (`data/raw/` → clean Parquet in `data/processed/npci/`) with NPCI duplicate quarantine manifest, alias mapping, filename-based `report_month`, `[0.0, 1.0]` rate normalization, and entity canonicalization.
 - [ ] Build PaySim all-transaction velocity/fan-in/fan-out feature pipeline (dropping 4 balance cols + `isFlaggedFraud`, zero-amount guards, filtering ATO train/eval to `TRANSFER` + `CASH_OUT`).
 - [ ] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
 
