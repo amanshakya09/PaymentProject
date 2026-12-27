@@ -1,9 +1,9 @@
 # PaymentProject — Living Roadmap
 
 ## Current Status
-- **Active Phase:** Phase 2 (Canonical ETL & Leakage-Free Feature Pipelines)
-- **Active Branch:** `dev`
-- **Next Milestone:** Phase 2 Step 3 — COD/RTO `order_id`-grain & point-in-time feature ETL (`Q1` COD).
+- **Active Phase:** Phase 3 (Core Intelligence Engines — ML & Routing)
+- **Active Branch:** `feature/cod-rto-etl` (COD/RTO ETL verified locally; Phase 2 complete once committed)
+- **Next Milestone:** Commit/promote COD/RTO ETL (`feature/cod-rto-etl` → `dev` → `test`), then build Phase 3 Step 1 — Pillar 1 (`Q3` Gateway) NPCI Beta priors + TD-only CUSUM + Contextual Thompson Sampling.
 
 ---
 
@@ -24,12 +24,12 @@
   - [x] Define Redis key schema & TTL design (1m/5m/1h bank SR, CUSUM state, UPI sliding-window velocity counters).
   - [x] Define webhook idempotency state machine and Pydantic v2 API contracts (`/v1/evaluate`, `/v1/webhooks/{provider}`).
 
-## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[IN PROGRESS]`
+## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[DONE]`
 - [x] Build DuckDB ETL (`data/raw/` → clean Parquet in `data/processed/npci/`) with NPCI duplicate quarantine manifest, alias mapping, filename-based `report_month`, `[0.0, 1.0]` rate normalization, and entity canonicalization.
 - [x] Build PaySim all-transaction velocity/fan-in/fan-out feature pipeline (dropping 4 balance cols + `isFlaggedFraud`, zero-amount guards, filtering ATO train/eval to `TRANSFER` + `CASH_OUT`).
-- [ ] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
+- [x] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
 
-## Phase 3 — Core Intelligence Engines (ML & Routing) `[PENDING]`
+## Phase 3 — Core Intelligence Engines (ML & Routing) `[IN PROGRESS]`
 - [ ] **Pillar 1:** NPCI Beta priors + TD-only CUSUM circuit breaker + Contextual Thompson Sampling simulator/evaluator.
 - [ ] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
 - [ ] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
