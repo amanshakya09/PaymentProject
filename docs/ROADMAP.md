@@ -2,8 +2,8 @@
 
 ## Current Status
 - **Active Phase:** Phase 3 (Core Intelligence Engines — ML & Routing)
-- **Active Branch:** `feature/cod-rto-etl` (COD/RTO ETL verified locally; Phase 2 complete once committed)
-- **Next Milestone:** Commit/promote COD/RTO ETL (`feature/cod-rto-etl` → `dev` → `test`), then build Phase 3 Step 1 — Pillar 1 (`Q3` Gateway) NPCI Beta priors + TD-only CUSUM + Contextual Thompson Sampling.
+- **Active Branch:** `dev`
+- **Next Milestone:** Phase 3 Step 2 — Pillar 2 (`Q2` Fraud) PaySim LightGBM → ONNX ATO model & 3-layer Redis guardrails.
 
 ---
 
@@ -30,7 +30,7 @@
 - [x] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
 
 ## Phase 3 — Core Intelligence Engines (ML & Routing) `[IN PROGRESS]`
-- [ ] **Pillar 1:** NPCI Beta priors + TD-only CUSUM circuit breaker + Contextual Thompson Sampling simulator/evaluator.
+- [x] **Pillar 1:** NPCI Beta priors + TD-only CUSUM circuit breaker + Contextual Thompson Sampling simulator/evaluator.
 - [ ] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
 - [ ] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
 
