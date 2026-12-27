@@ -3,7 +3,7 @@
 ## Current Status
 - **Active Phase:** Phase 2 (Canonical ETL & Leakage-Free Feature Pipelines)
 - **Active Branch:** `dev`
-- **Next Milestone:** Phase 2 Step 2 — PaySim all-transaction causal velocity & fan-in/fan-out graph feature pipeline (`Q2` Fraud).
+- **Next Milestone:** Phase 2 Step 3 — COD/RTO `order_id`-grain & point-in-time feature ETL (`Q1` COD).
 
 ---
 
@@ -26,7 +26,7 @@
 
 ## Phase 2 — Canonical ETL & Leakage-Free Feature Pipelines `[IN PROGRESS]`
 - [x] Build DuckDB ETL (`data/raw/` → clean Parquet in `data/processed/npci/`) with NPCI duplicate quarantine manifest, alias mapping, filename-based `report_month`, `[0.0, 1.0]` rate normalization, and entity canonicalization.
-- [ ] Build PaySim all-transaction velocity/fan-in/fan-out feature pipeline (dropping 4 balance cols + `isFlaggedFraud`, zero-amount guards, filtering ATO train/eval to `TRANSFER` + `CASH_OUT`).
+- [x] Build PaySim all-transaction velocity/fan-in/fan-out feature pipeline (dropping 4 balance cols + `isFlaggedFraud`, zero-amount guards, filtering ATO train/eval to `TRANSFER` + `CASH_OUT`).
 - [ ] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
 
 ## Phase 3 — Core Intelligence Engines (ML & Routing) `[PENDING]`
