@@ -42,7 +42,7 @@ jobs:
           echo "Validated promotion inputs for release v${RELEASE_VERSION}."
 
       - name: Checkout test branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: test
           fetch-depth: 0
@@ -84,7 +84,7 @@ jobs:
 
     steps:
       - name: Checkout main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0

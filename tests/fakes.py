@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -70,8 +71,11 @@ class FakePgStateStore:
         rail: PaymentRail,
         issuer_bank_code: str,
         prior: BetaPrior,
+        *,
+        now_ts: float | None = None,
     ) -> PgStatsSnapshot:
         """Fetch live OK/BD/TD counters and CUSUM state for one corridor."""
+        del now_ts
         key = self._key(pg, rail, issuer_bank_code)
         ok_cnt, bd_cnt, td_cnt = self._counts.get(key, [0.0, 0.0, 0.0])
         cusum = self._cusums.get(key, CusumState(mu_0=prior.baseline_td_rate))
@@ -113,7 +117,7 @@ class FakePgStateStore:
             now_ts=now_ts,
             config=cusum_config,
         )
-        return self.get_snapshot(pg, rail, issuer_bank_code, prior)
+        return self.get_snapshot(pg, rail, issuer_bank_code, prior, now_ts=now_ts)
 
 
 class FakeDowntimeFlagStore:
@@ -499,11 +503,16 @@ class FakeRedisPipeline:
         self._ops: list[Callable[[], object]] = []
 
     def hgetall(self, name: str) -> FakeRedisPipeline:
-        self._ops.append(lambda: dict(self._client.hashes.get(name, {})))
+        def _op() -> dict[str, str]:
+            self._client._purge_if_expired(name)
+            return dict(self._client.hashes.get(name, {}))
+
+        self._ops.append(_op)
         return self
 
     def hincrby(self, name: str, key: str, amount: int = 1) -> FakeRedisPipeline:
         def _op() -> int:
+            self._client._purge_if_expired(name)
             bucket = self._client.hashes.setdefault(name, {})
             new_val = int(bucket.get(key, "0")) + amount
             bucket[key] = str(new_val)
@@ -514,6 +523,7 @@ class FakeRedisPipeline:
 
     def hset(self, name: str, mapping: Mapping[str, str]) -> FakeRedisPipeline:
         def _op() -> int:
+            self._client._purge_if_expired(name)
             bucket = self._client.hashes.setdefault(name, {})
             bucket.update({str(k): str(v) for k, v in mapping.items()})
             return len(mapping)
@@ -523,7 +533,7 @@ class FakeRedisPipeline:
 
     def expire(self, name: str, time: int) -> FakeRedisPipeline:
         def _op() -> bool:
-            self._client.ttls[name] = time
+            self._client.set_expire(name, time)
             return True
 
         self._ops.append(_op)
@@ -538,11 +548,31 @@ class FakeRedisPipeline:
 class FakeRedisClient:
     """In-memory behavioral fake implementing RedisClientProtocol with TTL and timeout hooks."""
 
-    def __init__(self, *, simulate_timeout: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        simulate_timeout: bool = False,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.simulate_timeout = simulate_timeout
+        self._clock = clock
         self.hashes: dict[str, dict[str, str]] = {}
         self.strings: dict[str, str] = {}
         self.ttls: dict[str, int] = {}
+        self._expires_at: dict[str, float] = {}
+
+    def _purge_if_expired(self, name: str) -> None:
+        exp = self._expires_at.get(name)
+        if exp is not None and self._clock() >= exp:
+            self.hashes.pop(name, None)
+            self.strings.pop(name, None)
+            self.ttls.pop(name, None)
+            self._expires_at.pop(name, None)
+
+    def set_expire(self, name: str, ttl_seconds: int) -> None:
+        self.ttls[name] = ttl_seconds
+        self._expires_at[name] = self._clock() + ttl_seconds
+        self._purge_if_expired(name)
 
     def pipeline(self, transaction: bool = False) -> FakeRedisPipeline:
         del transaction
@@ -551,6 +581,7 @@ class FakeRedisClient:
     def hgetall(self, name: str) -> dict[str, str]:
         if self.simulate_timeout:
             raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        self._purge_if_expired(name)
         return dict(self.hashes.get(name, {}))
 
     def set(
@@ -563,11 +594,12 @@ class FakeRedisClient:
     ) -> bool:
         if self.simulate_timeout:
             raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        self._purge_if_expired(name)
         if nx and name in self.strings:
             return False
         self.strings[name] = value
         if ex is not None:
-            self.ttls[name] = ex
+            self.set_expire(name, ex)
         return True
 
     def delete(self, *names: str) -> int:
@@ -575,9 +607,12 @@ class FakeRedisClient:
             raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
         deleted = 0
         for name in names:
-            if name in self.hashes:
-                del self.hashes[name]
+            self._purge_if_expired(name)
+            if name in self.hashes or name in self.strings:
+                self.hashes.pop(name, None)
+                self.strings.pop(name, None)
                 self.ttls.pop(name, None)
+                self._expires_at.pop(name, None)
                 deleted += 1
         return deleted
 
