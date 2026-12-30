@@ -2,8 +2,8 @@
 
 ## Current Status
 - **Active Phase:** Phase 3 (Core Intelligence Engines — ML & Routing)
-- **Active Branch:** `feature/ato-fraud-model` (Pillar 2 / Q2 ATO model verified locally; ready to commit)
-- **Next Milestone:** Commit/promote Pillar 2 (`feature/ato-fraud-model` -> `dev` -> `test`), then build Phase 3 Step 3 — Pillar 3 (`Q1` COD) LightGBM -> ONNX gatekeeper.
+- **Active Branch:** `dev` (Hexagonal architecture & `import-linter` boundaries aligned)
+- **Next Milestone:** Phase 3 Step 3 — Pillar 3 (`Q1` COD/RTO) LightGBM → ONNX gatekeeper on `feature/cod-rto-model`.
 
 ---
 
@@ -39,7 +39,8 @@
 - [ ] Synchronous `POST /v1/evaluate` (`<100ms` hard budget, `<35ms` p99 target) integrating all 3 pillars with zero OLAP/LLM calls on the hot path.
 - [ ] HMAC-verified, idempotent `POST /v1/webhooks/{provider}` with Razorpay/Cashfree test sandbox validation.
 - [ ] Ingest Razorpay & Cashfree Bank Downtime Webhooks (stale-event guard, mandatory Redis TTL flags, realistic mock-payload tests) alongside TD-only CUSUM in Pillar 1.
-- [ ] Enforce Hexagonal boundary checks via `import-linter` and add shared `tests/contract/` suites (running identical assertions against both `tests/fakes.py` and real adapters) in CI.
+- [x] Enforce Hexagonal boundary checks via `import-linter` in CI (`ci-test.yml`) and add shared `tests/contract/` suites for domain ports (`PgStateStore`, `AtoScorerPort`, `DowntimeFlagPort`).
+- [ ] Extend `tests/contract/` suites to concrete Phase 4 Redis, PostgreSQL, and Razorpay/Cashfree webhook adapters.
 
 ## Phase 5 — Benchmarking, Radar UI & Prod Release `[PENDING]`
 - [ ] Load testing (Locust/k6) validating `<35ms` p99 `/v1/evaluate` latency under concurrency.

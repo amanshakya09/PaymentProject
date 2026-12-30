@@ -1,4 +1,4 @@
-"""Non-custodial Indian digital payments reliability, UPI ATO fraud, and D2C COD/RTO risk engine."""
+"""Hexagonal Package Root (SRP): Exposes semantic version of the non-custodial risk engine."""
 
 from payment_project.version import __version__
 

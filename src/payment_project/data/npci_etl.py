@@ -1,4 +1,4 @@
-"""Canonical DuckDB ETL converting read-only NPCI Excel files into clean Parquet tables."""
+"""Canonical ETL + SRP: Converts read-only NPCI Excel files into normalized Parquet tables."""
 
 from __future__ import annotations
 

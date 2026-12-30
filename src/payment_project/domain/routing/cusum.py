@@ -1,37 +1,8 @@
-"""TD-only CUSUM sequential circuit breaker for payment gateway/bank health."""
+"""Circuit Breaker + SRP: TD-only CUSUM detector isolating business declines from PG health."""
 
 from __future__ import annotations
 
-from typing import Literal
-
-from pydantic import BaseModel, ConfigDict, Field
-
-PaymentOutcome = Literal["OK", "BD", "TD"]
-BreakerStatus = Literal["CLOSED", "OPEN", "HALF_OPEN"]
-
-
-class CusumConfig(BaseModel):
-    """Tuning parameters for the TD-only CUSUM circuit breaker."""
-
-    model_config = ConfigDict(frozen=True)
-
-    slack: float = Field(default=0.04, gt=0.0, lt=0.5)
-    threshold_h: float = Field(default=3.5, gt=0.0)
-    cooldown_seconds: float = Field(default=60.0, ge=0.0)
-    half_open_successes_to_close: int = Field(default=3, ge=1)
-    half_open_probe_prob: float = Field(default=0.05, ge=0.0, le=1.0)
-
-
-class CusumState(BaseModel):
-    """Serializable per-(PG, rail, bank) CUSUM breaker state matching Redis hash fields."""
-
-    model_config = ConfigDict(frozen=True)
-
-    mu_0: float = Field(ge=0.0, le=1.0)
-    s_pos: float = Field(default=0.0, ge=0.0)
-    tripped: bool = False
-    cooldown_until: float = Field(default=0.0, ge=0.0)
-    half_open_ok_streak: int = Field(default=0, ge=0)
+from payment_project.domain.models import BreakerStatus, CusumConfig, CusumState, PaymentOutcome
 
 
 def breaker_status(state: CusumState, *, now_ts: float) -> BreakerStatus:

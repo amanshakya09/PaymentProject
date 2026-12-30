@@ -403,7 +403,7 @@ tests/
 └── integration/                         # End-to-end Docker / DB / HTTP webhook integration tests
 ```
 
-> **Current Pre-Phase-4 Module Map:** Implemented Phase 1–3 modules currently live under `data/{profiler,npci_etl,paysim_etl,cod_rto_etl}.py`, `routing/{priors,cusum,router,simulator}.py`, and `models/{metrics,ato_guard,ato_trainer}.py`, and will align cleanly into `domain/`, `adapters/`, `data/`, and `ml/` during Phase 4 runtime wiring.
+> **Alignment Status:** `domain/`, `adapters/`, `data/`, `ml/`, and `tests/{fakes.py,unit/,contract/,integration/}` are aligned and guarded by `import-linter` in CI; `api/` routes, `application/` use cases, runtime Redis/PostgreSQL/ClickHouse/webhook concrete adapters, `main.py`, `config.py`, and `dependencies.py` populate in Phase 4.
 
 ---
 

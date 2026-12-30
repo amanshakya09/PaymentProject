@@ -1,4 +1,4 @@
-"""Non-stationary outage and BD-surge simulator benchmarking Pillar 1 routing policies."""
+"""Offline Simulator + SRP: Benchmarks Pillar 1 policies across outage and BD-surge traffic."""
 
 from __future__ import annotations
 
@@ -9,16 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from payment_project.routing.cusum import CusumConfig, PaymentOutcome
-from payment_project.routing.priors import NpciPriorStore, calibrate_priors_from_npci_parquet
-from payment_project.routing.router import (
-    InMemoryPgStateStore,
+from payment_project.adapters.cache.in_memory_store import InMemoryPgStateStore
+from payment_project.domain.models import (
+    CusumConfig,
     PaymentGateway,
+    PaymentOutcome,
     PaymentRail,
     RouterConfig,
     RoutingContext,
-    SmartGatewayRouter,
 )
+from payment_project.domain.routing.bandit_router import NpciPriorStore, SmartGatewayRouter
+from payment_project.ml.fit_npci_priors import calibrate_priors_from_npci_parquet
 
 PolicyName = Literal[
     "round_robin",
