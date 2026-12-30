@@ -1,9 +1,9 @@
 # PaymentProject — Living Roadmap
 
 ## Current Status
-- **Active Phase:** Phase 3 (Core Intelligence Engines — ML & Routing)
-- **Active Branch:** `dev` (Hexagonal architecture & `import-linter` boundaries aligned)
-- **Next Milestone:** Phase 3 Step 3 — Pillar 3 (`Q1` COD/RTO) LightGBM → ONNX gatekeeper on `feature/cod-rto-model`.
+- **Active Phase:** Phase 4 (Production Runtime & Sandbox Webhooks)
+- **Active Branch:** `dev` (All 3 Phase 3 ML/routing engines complete)
+- **Next Milestone:** Start Phase 4 (Docker Compose + PostgreSQL DDL/Outbox + Redis feature/downtime store + FastAPI `/v1/evaluate` & HMAC webhooks).
 
 ---
 
@@ -13,11 +13,11 @@
 - [x] Configure 4-stage Git & GitHub Actions pipeline (`ci-dev.yml`, `ci-test.yml`, `promote-prod.yml`), `production` environment approval gate, and `main` protection ruleset.
 - [x] Create permanent context docs (`docs/PROJECT_CONTEXT.md`, `docs/DATA_HYGIENE_DECISIONS.md`, `docs/ROADMAP.md`) and upgrade `AGENTS.md`.
 
-## Phase 1 — Deep Data Profiling & Low-Level Design `[DONE — Pending CI Tab Confirmation]`
+## Phase 1 — Deep Data Profiling & Low-Level Design `[DONE]`
 - [x] **1A — Deep Audit & Quality Gates:**
   - [x] Harden `src/payment_project/data/profiler.py` with NPCI normalized content-hash duplicates, banner-vs-filename checks, cell hygiene/entity variants, PaySim 5-way classification + `isFlaggedFraud` + `amount == 0.0`, and COD/RTO order grain + `order_status` × `is_returned` cross-tab + right-censoring + full categoricals (`<= 20`) + type/leakage warnings.
   - [x] Regenerate `docs/data_profile.md`, expand CI-safe tests in `tests/test_profiler.py`, pass all local gates (`ruff`, `mypy`, `bandit`, `pytest` 87.36%, `uv build`), and push `dev` & `test`.
-  - [ ] Confirm `CI - Dev (Fast Checks)` and `CI - Test (Rigorous Suite)` are green in GitHub Actions UI (`gh` CLI not installed locally).
+  - [x] Confirm `CI - Dev (Fast Checks)` and `CI - Test (Rigorous Suite)` are green on GitHub Actions (verified via GitHub Actions REST API).
 - [x] **1B — Low-Level Design (`docs/architecture/LLD.md`):**
   - [x] Define canonical Parquet schemas (NPCI, PaySim, COD/RTO).
   - [x] Define PostgreSQL DDL (canonical payment state machine, webhook idempotency locks, audit trails, delayed label stitching).
@@ -29,10 +29,10 @@
 - [x] Build PaySim all-transaction velocity/fan-in/fan-out feature pipeline (dropping 4 balance cols + `isFlaggedFraud`, zero-amount guards, filtering ATO train/eval to `TRANSFER` + `CASH_OUT`).
 - [x] Build COD/RTO `order_id`-grain ETL + nullable `BOOLEAN` `is_late_delivery` + late-September right-censoring cutoff + strictly lagged point-in-time buyer/pincode/category aggregates with checkout-time feature allowlist.
 
-## Phase 3 — Core Intelligence Engines (ML & Routing) `[IN PROGRESS]`
+## Phase 3 — Core Intelligence Engines (ML & Routing) `[DONE]`
 - [x] **Pillar 1:** NPCI Beta priors + TD-only CUSUM circuit breaker + Contextual Thompson Sampling simulator/evaluator.
 - [x] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
-- [ ] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
+- [x] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
 
 ## Phase 4 — Production Runtime & Sandbox Webhooks `[PENDING]`
 - [ ] Docker Compose stack (PostgreSQL + Redis + ClickHouse + FastAPI service).

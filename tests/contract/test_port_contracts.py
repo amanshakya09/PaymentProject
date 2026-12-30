@@ -9,18 +9,27 @@ import numpy as np
 import pytest
 
 from payment_project.adapters.cache.in_memory_store import InMemoryPgStateStore
-from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer
+from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer, CodOnnxScorer
+from payment_project.domain.cod import COD_MODEL_FEATURES, CodGatekeeper
 from payment_project.domain.fraud import ATO_MODEL_FEATURES, AtoGuard
 from payment_project.domain.models import (
     AtoVelocitySignals,
     BankDowntimeEvent,
     BetaPrior,
+    CodCheckoutSignals,
     CusumConfig,
 )
-from payment_project.domain.ports import AtoScorerPort, DowntimeFlagPort, PgStateStore
+from payment_project.domain.ports import (
+    AtoScorerPort,
+    CodScorerPort,
+    DowntimeFlagPort,
+    PgStateStore,
+)
 from payment_project.ml.train_ato import train_ato_model
-from tests.fakes import FakeAtoScorer, FakeDowntimeFlagStore, FakePgStateStore
+from payment_project.ml.train_cod import train_cod_model
+from tests.fakes import FakeAtoScorer, FakeCodScorer, FakeDowntimeFlagStore, FakePgStateStore
 from tests.unit.test_ato_guard import _write_synthetic_paysim_parquet
+from tests.unit.test_cod_gatekeeper import _write_synthetic_cod_orders_parquet
 
 
 @pytest.mark.parametrize("store_cls", [FakePgStateStore, InMemoryPgStateStore])
@@ -127,3 +136,34 @@ def test_downtime_flag_port_contract() -> None:
     )
     store.apply_downtime_event(stale, now=t0)
     assert store.is_bank_downtime_active("RAZORPAY", "UPI", "SBI", now=t0) is True
+
+
+@pytest.mark.parametrize("use_real_onnx", [False, True])
+def test_cod_scorer_port_contract(tmp_path: Path, use_real_onnx: bool) -> None:
+    """Verify both FakeCodScorer and CodOnnxScorer satisfy CodScorerPort and CodGatekeeper LSP."""
+    scorer: CodScorerPort
+    if use_real_onnx:
+        pq = tmp_path / "cod_orders.parquet"
+        onnx = tmp_path / "cod.onnx"
+        _write_synthetic_cod_orders_parquet(pq)
+        train_cod_model(pq, onnx, n_estimators=20, num_leaves=7)
+        scorer = CodOnnxScorer.from_model_dir(onnx)
+    else:
+        scorer = FakeCodScorer()
+
+    assert scorer.metadata.feature_names == COD_MODEL_FEATURES
+    assert 0.0 <= scorer.metadata.force_prepaid_threshold <= 1.0
+
+    sig = CodCheckoutSignals(order_hour=15, order_value=2500.0, amount_paid=2500.0)
+    one_prob = scorer.predict_one(sig)
+    batch_probs = scorer.predict_batch(np.zeros((2, len(COD_MODEL_FEATURES)), dtype=np.float32))
+    assert batch_probs.shape == (2,)
+    assert 0.0 <= one_prob <= 1.0
+    assert np.all((batch_probs >= 0.0) & (batch_probs <= 1.0))
+
+    with pytest.raises(ValueError, match="Expected shape"):
+        scorer.predict_batch(np.zeros((1, len(COD_MODEL_FEATURES) - 1), dtype=np.float32))
+
+    decision = CodGatekeeper(scorer).evaluate(sig)
+    assert decision.model_version == scorer.metadata.model_version
+    assert decision.degraded is False

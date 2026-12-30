@@ -13,6 +13,7 @@ PaymentRail = Literal["UPI", "CARD", "NETBANKING"]
 PaymentOutcome = Literal["OK", "BD", "TD"]
 BreakerStatus = Literal["CLOSED", "OPEN", "HALF_OPEN"]
 AtoPolicyAction = Literal["ALLOW", "STEP_UP_RBA", "BLOCK"]
+CodPolicyAction = Literal["ALLOW_COD", "FORCE_PREPAID_ONLY", "NOT_APPLICABLE"]
 PaySimTxType = Literal["TRANSFER", "CASH_OUT", "PAYMENT", "CASH_IN", "DEBIT"]
 DowntimeStatus = Literal["SCHEDULED", "ACTIVE", "RESOLVED", "CANCELLED"]
 DowntimeSeverity = Literal["HIGH", "MEDIUM", "LOW"]
@@ -222,3 +223,80 @@ class FraudEvalMetrics(BaseModel):
     fp: int
     fn: int
     tn: int
+
+
+class CodRuleConfig(BaseModel):
+    """Thresholds for Layer 1 deterministic COD refusal guardrails and fallback."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repeat_rto_min_cod_orders: int = Field(default=2, ge=1)
+    repeat_rto_rate_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    extreme_cancel_min_orders: int = Field(default=3, ge=1)
+    extreme_cancel_rate_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    degraded_high_value_inr: float = Field(default=10_000.0, ge=0.0)
+    degraded_slow_delivery_days: int = Field(default=4, ge=1)
+
+
+class CodCheckoutSignals(BaseModel):
+    """Non-custodial checkout-allowlist & lagged-history signals for one COD evaluation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    order_hour: int = Field(ge=0, le=23)
+    is_weekend: bool = False
+    account_tenure_days: int = Field(default=0, ge=0)
+    is_plus_member: bool = False
+    coupon_used: bool = False
+    coupon_discount: float = Field(default=0.0, ge=0.0)
+    shipping_fee: float = Field(default=0.0, ge=0.0)
+    cod_fee: float = Field(default=0.0, ge=0.0)
+    items_count: int = Field(default=1, ge=1)
+    order_value: float = Field(ge=0.0)
+    amount_paid: float = Field(ge=0.0)
+    unique_categories: int = Field(default=1, ge=1)
+    has_size_based_item: bool = False
+    min_product_rating: float = Field(default=4.0, ge=0.0, le=5.0)
+    avg_seller_rating: float = Field(default=4.0, ge=0.0, le=5.0)
+    has_seller_fulfilled_item: bool = False
+    promised_delivery_days_max: int = Field(default=3, ge=0)
+    city_tier: str = "Tier 1"
+    region: str = "South"
+    device: str = "Android App"
+    fulfilled_by_mode: str = "Marketplace Warehouse"
+    courier_partner_mode: str = "Courier A"
+    primary_category: str = "Mobiles"
+    sale_event: str | None = None
+
+    # Strictly lagged point-in-time historical signals (< current checkout timestamp).
+    cust_prior_orders_cnt: int = Field(default=0, ge=0)
+    cust_prior_cod_orders_cnt: int = Field(default=0, ge=0)
+    cust_prior_prepaid_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    cust_prior_rto_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+    cust_prior_return_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+    cust_prior_cancel_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+    cust_prior_late_delivery_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+    city_tier_prior_rto_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+    category_prior_rto_rate_90d: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CodDecision(BaseModel):
+    """Pillar 3 COD gatekeeper decision combining deterministic rules and ONNX risk score."""
+
+    model_config = ConfigDict(frozen=True)
+
+    action: CodPolicyAction
+    rto_probability: float | None
+    rule_hits: tuple[str, ...]
+    model_version: str
+    degraded: bool = False
+
+
+class CodModelMetadata(BaseModel):
+    """Calibration and schema contract metadata saved alongside the COD ONNX model."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model_version: str
+    feature_names: tuple[str, ...]
+    force_prepaid_threshold: float = Field(ge=0.0, le=1.0)
