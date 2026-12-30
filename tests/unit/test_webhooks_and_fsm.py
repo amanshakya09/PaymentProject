@@ -17,12 +17,14 @@ from payment_project.domain.fraud import AtoGuard
 from payment_project.domain.models import (
     AtoVelocitySignals,
     BetaPrior,
+    CanonicalPaymentState,
     CheckoutEvaluationCommand,
     CodCheckoutSignals,
     CusumConfig,
     PaymentIntentRecord,
 )
 from payment_project.domain.payments import (
+    ALLOWED_TRANSITIONS,
     STATE_RANKS,
     attempt_payment_transition,
     recommend_failure_rescue,
@@ -80,8 +82,30 @@ def test_canonical_fsm_monotonic_invariants_and_4_rescue_paths() -> None:
 
     # Mutually exclusive rank-90 sibling terminal states cannot overwrite each other.
     assert attempt_payment_transition("CHARGEBACK_WON", "CHARGEBACK_LOST").applied is False
-    # Refund cannot occur directly from a failed uncaptured payment.
-    assert attempt_payment_transition("FAILED_BD", "REFUNDED").applied is False
+    # Explicit transition matrix blocks illegal lateral/forward skips (even across higher ranks).
+    illegal_jumps: list[tuple[CanonicalPaymentState, CanonicalPaymentState]] = [
+        ("CREATED", "REFUNDED"),
+        ("CREATED", "CHARGEBACK_OPEN"),
+        ("ROUTED", "REFUNDED"),
+        ("FAILED_BD", "REFUNDED"),
+        ("FAILED_BD", "CHARGEBACK_OPEN"),
+        ("FAILED_BD", "CAPTURED"),
+        ("FAILED_TD", "AUTHORIZED"),
+        ("FAILED_TD", "REFUNDED"),
+        ("FAILED_TD", "CHARGEBACK_OPEN"),
+        ("EXPIRED", "REFUNDED"),
+        ("EXPIRED", "CHARGEBACK_OPEN"),
+        ("REFUNDED", "CHARGEBACK_WON"),
+    ]
+    for src, dst in illegal_jumps:
+        assert dst not in ALLOWED_TRANSITIONS[src]
+        res_bad = attempt_payment_transition(src, dst)
+        assert res_bad.applied is False
+        assert res_bad.status == "IGNORED_STALE"
+
+    # RBI/UPI late approvals from FAILED_TD / EXPIRED to CAPTURED remain allowed.
+    assert attempt_payment_transition("FAILED_TD", "CAPTURED").applied is True
+    assert attempt_payment_transition("EXPIRED", "CAPTURED").applied is True
 
     # 4 HLD Failure Rescue Paths:
     pre_otp = recommend_failure_rescue("FAILED_TD", otp_started=False, has_alternate_pg=True)

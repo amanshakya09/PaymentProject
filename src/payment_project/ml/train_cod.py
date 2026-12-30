@@ -111,6 +111,22 @@ _NUMERIC_COD_SQL_COLS: tuple[str, ...] = (
 )
 
 
+class CodUnitEconomics(BaseModel):
+    """Transparent INR unit-economics trade-off for FORCE_PREPAID_ONLY cutoffs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    rto_logistics_cost_inr: float
+    fp_abandonment_rate: float
+    gross_margin_rate: float
+    avg_fp_order_value_inr: float
+    flagged_orders: int
+    saved_rto_logistics_inr: float
+    fp_friction_cost_inr: float
+    net_unit_economics_inr: float
+    break_even_precision_pct: float
+
+
 class CodTrainResult(BaseModel):
     """Training summary, ONNX parity verification, and val/test COD/RTO metrics."""
 
@@ -123,9 +139,172 @@ class CodTrainResult(BaseModel):
     train_rto_count: int
     val_metrics: FraudEvalMetrics
     test_metrics: FraudEvalMetrics
+    val_baseline_metrics: FraudEvalMetrics
+    test_baseline_metrics: FraudEvalMetrics
+    pr_auc_lift_over_baseline: float
+    recall_lift_over_baseline: float
+    unit_economics: CodUnitEconomics
     force_prepaid_threshold: float
     onnx_max_abs_diff: float
     top_features: tuple[tuple[str, int], ...]
+    report_path: str | None = None
+
+
+def _compute_heuristic_baseline_scores(
+    x_split: NDArray[np.float32],
+    *,
+    train_base_rate: float,
+) -> NDArray[np.float64]:
+    """Simple non-ML baseline using lagged buyer RTO rate with city-tier prior fallback."""
+    cust_idx = COD_MODEL_FEATURES.index("cust_prior_rto_rate_90d")
+    tier_idx = COD_MODEL_FEATURES.index("city_tier_prior_rto_rate_90d")
+    cust_rto = x_split[:, cust_idx].astype(np.float64)
+    tier_rto = x_split[:, tier_idx].astype(np.float64)
+    fallback = np.where(np.isnan(tier_rto), float(train_base_rate), tier_rto)
+    return np.where(np.isnan(cust_rto), fallback, cust_rto)
+
+
+def _compute_cod_unit_economics(
+    x_test: NDArray[np.float32],
+    y_test: NDArray[np.int32],
+    test_scores: NDArray[np.float64],
+    test_metrics: FraudEvalMetrics,
+    *,
+    threshold: float,
+    rto_logistics_cost_inr: float,
+    fp_abandonment_rate: float,
+    gross_margin_rate: float,
+) -> CodUnitEconomics:
+    """Estimate test-split INR RTO savings vs. false-positive prepaid margin friction."""
+    val_idx = COD_MODEL_FEATURES.index("order_value")
+    fp_mask = (y_test == 0) & (test_scores >= threshold)
+    fp_values = x_test[fp_mask, val_idx].astype(np.float64)
+    all_values = x_test[:, val_idx].astype(np.float64)
+    avg_fp_order_value = (
+        float(np.mean(fp_values)) if len(fp_values) > 0 else float(np.mean(all_values))
+    )
+
+    saved_inr = float(test_metrics.tp) * rto_logistics_cost_inr
+    friction_per_fp = avg_fp_order_value * gross_margin_rate * fp_abandonment_rate
+    friction_inr = float(test_metrics.fp) * friction_per_fp
+    denom = rto_logistics_cost_inr + friction_per_fp
+    break_even_pct = (friction_per_fp / denom * 100.0) if denom > 0.0 else 0.0
+
+    return CodUnitEconomics(
+        rto_logistics_cost_inr=round(rto_logistics_cost_inr, 2),
+        fp_abandonment_rate=round(fp_abandonment_rate, 4),
+        gross_margin_rate=round(gross_margin_rate, 4),
+        avg_fp_order_value_inr=round(avg_fp_order_value, 2),
+        flagged_orders=test_metrics.tp + test_metrics.fp,
+        saved_rto_logistics_inr=round(saved_inr, 2),
+        fp_friction_cost_inr=round(friction_inr, 2),
+        net_unit_economics_inr=round(saved_inr - friction_inr, 2),
+        break_even_precision_pct=round(break_even_pct, 2),
+    )
+
+
+def _render_cod_eval_report(res: CodTrainResult) -> str:
+    """Format an honest chronological COD/RTO benchmark & INR unit-economics Markdown report."""
+    vm, tm = res.val_metrics, res.test_metrics
+    vb, tb = res.val_baseline_metrics, res.test_baseline_metrics
+    ue = res.unit_economics
+    return "\n".join(
+        [
+            f"# Q1 COD/RTO Gatekeeper Evaluation Report (`{res.model_version}`)",
+            "",
+            "## 1. Chronological Split & Base RTO Rates",
+            f"- **Train Rows:** `{res.train_rows:,}` (`{res.train_rto_count:,}` RTOs)",
+            f"- **Validation Rows:** `{vm.total_rows:,}` (`{vm.positive_rows:,}` RTOs, "
+            f"**{vm.positive_rate_pct:.2f}%** base RTO rate)",
+            f"- **Test Rows:** `{tm.total_rows:,}` (`{tm.positive_rows:,}` RTOs, "
+            f"**{tm.positive_rate_pct:.2f}%** base RTO rate)",
+            (
+                f"- **Calibrated `FORCE_PREPAID_ONLY` Threshold (Val @ {tm.target_fpr:.1%} "
+                f"FPR target):** `{res.force_prepaid_threshold:.6f}` "
+                f"(ONNX parity max abs diff: `{res.onnx_max_abs_diff:.2e}`)"
+            ),
+            "",
+            "## 2. Model vs. Non-ML Heuristic Baseline",
+            (
+                "_Non-ML baseline: lagged customer 90d RTO rate with city-tier prior & "
+                "train base-rate fallback._"
+            ),
+            "",
+            (
+                "| Split | System | PR-AUC | ROC-AUC | Recall @ Target FPR | "
+                "Actual FPR | Precision | Brier |"
+            ),
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            (
+                f"| Val | Heuristic Baseline | {vb.pr_auc:.6f} | {vb.roc_auc:.6f} | "
+                f"{vb.recall_at_target_fpr:.4%} | {vb.actual_fpr:.4%} | "
+                f"{vb.precision_at_target_fpr:.4%} | {vb.brier_score:.6f} |"
+            ),
+            (
+                f"| Val | LightGBM -> ONNX | {vm.pr_auc:.6f} | {vm.roc_auc:.6f} | "
+                f"{vm.recall_at_target_fpr:.4%} | {vm.actual_fpr:.4%} | "
+                f"{vm.precision_at_target_fpr:.4%} | {vm.brier_score:.6f} |"
+            ),
+            (
+                f"| Test | Heuristic Baseline | {tb.pr_auc:.6f} | {tb.roc_auc:.6f} | "
+                f"{tb.recall_at_target_fpr:.4%} | {tb.actual_fpr:.4%} | "
+                f"{tb.precision_at_target_fpr:.4%} | {tb.brier_score:.6f} |"
+            ),
+            (
+                f"| Test | LightGBM -> ONNX | {tm.pr_auc:.6f} | {tm.roc_auc:.6f} | "
+                f"{tm.recall_at_target_fpr:.4%} | {tm.actual_fpr:.4%} | "
+                f"{tm.precision_at_target_fpr:.4%} | {tm.brier_score:.6f} |"
+            ),
+            "",
+            f"- **Test PR-AUC Lift vs. Heuristic:** `{res.pr_auc_lift_over_baseline:+.6f}`",
+            (
+                "- **Test Recall @ Target FPR Lift vs. Heuristic:** "
+                f"`{res.recall_lift_over_baseline:+.4%}`"
+            ),
+            (
+                f"- **Test Confusion Matrix (Threshold `{res.force_prepaid_threshold:.6f}`):** "
+                f"`TP={tm.tp}`, `FP={tm.fp}`, `FN={tm.fn}`, `TN={tm.tn}`"
+            ),
+            "",
+            "## 3. Transparent INR Unit-Economics Analysis (Test Split)",
+            "Assumptions documented explicitly for merchant P&L sensitivity:",
+            (
+                "- Reverse-logistics & lockup cost per prevented RTO: "
+                f"`INR {ue.rto_logistics_cost_inr:,.2f}`"
+            ),
+            (
+                "- Good-buyer prepaid conversion drop-off (`fp_abandonment_rate`): "
+                f"`{ue.fp_abandonment_rate:.1%}`"
+            ),
+            f"- Contribution margin rate (`gross_margin_rate`): `{ue.gross_margin_rate:.1%}`",
+            (
+                "- Average order value among flagged good buyers (FP): "
+                f"`INR {ue.avg_fp_order_value_inr:,.2f}`"
+            ),
+            "",
+            "| Metric | Value |",
+            "| :--- | ---: |",
+            f"| Orders Flagged (`TP + FP`) | {ue.flagged_orders} ({tm.tp} TP / {tm.fp} FP) |",
+            (
+                f"| Reverse-Logistics Cost Saved (`TP x INR {ue.rto_logistics_cost_inr:,.0f}`) | "
+                f"INR {ue.saved_rto_logistics_inr:,.2f} |"
+            ),
+            f"| False-Positive Prepaid Margin Friction | INR {ue.fp_friction_cost_inr:,.2f} |",
+            f"| **Net Test P&L Impact** | **INR {ue.net_unit_economics_inr:,.2f}** |",
+            f"| **Break-Even Precision Required** | **{ue.break_even_precision_pct:.2f}%** |",
+            "",
+            (
+                "> **Engineering Takeaway:** Because the single-marketplace public dataset "
+                f"exhibits modest behavioral lift (Test ROC-AUC `{tm.roc_auc:.4f}`, Precision "
+                f"`{tm.precision_at_target_fpr:.2%}` vs. break-even "
+                f"`{ue.break_even_precision_pct:.2f}%`), hard `FORCE_PREPAID_ONLY` cutoffs are "
+                "reserved for extreme repeat-RTO/cancellation offenders (Layer 1 guardrails) "
+                "and verified merchant telemetry pipelines, rather than aggressive checkout "
+                "blocking on weak signals."
+            ),
+            "",
+        ]
+    )
 
 
 def _encode_category_array(
@@ -223,6 +402,10 @@ def train_cod_model(
     max_depth: int = 4,
     reg_lambda: float = 20.0,
     random_state: int = 42,
+    report_output_path: Path | None = None,
+    rto_logistics_cost_inr: float = 180.0,
+    fp_abandonment_rate: float = 0.35,
+    gross_margin_rate: float = 0.20,
 ) -> CodTrainResult:
     """Train LightGBM COD/RTO model chronologically, calibrate threshold, and export to ONNX."""
     epochs, x_all, y_all = _load_eligible_cod_arrays(orders_parquet_path)
@@ -313,6 +496,30 @@ def train_cod_model(
         y_test, test_scores_onnx, threshold=force_threshold, target_fpr=target_fpr
     )
 
+    train_base_rate = float(np.mean(y_train))
+    val_heur_scores = _compute_heuristic_baseline_scores(x_val, train_base_rate=train_base_rate)
+    test_heur_scores = _compute_heuristic_baseline_scores(x_test, train_base_rate=train_base_rate)
+    heur_threshold = min(
+        1.0,
+        max(0.0, calibrate_threshold_at_fpr(y_val, val_heur_scores, target_fpr=target_fpr)),
+    )
+    val_baseline_metrics = evaluate_at_threshold(
+        y_val, val_heur_scores, threshold=heur_threshold, target_fpr=target_fpr
+    )
+    test_baseline_metrics = evaluate_at_threshold(
+        y_test, test_heur_scores, threshold=heur_threshold, target_fpr=target_fpr
+    )
+    unit_economics = _compute_cod_unit_economics(
+        x_test,
+        y_test,
+        test_scores_onnx,
+        test_metrics,
+        threshold=force_threshold,
+        rto_logistics_cost_inr=rto_logistics_cost_inr,
+        fp_abandonment_rate=fp_abandonment_rate,
+        gross_margin_rate=gross_margin_rate,
+    )
+
     importances = [int(v) for v in clf.feature_importances_]
     ranked_features = tuple(
         sorted(
@@ -322,7 +529,7 @@ def train_cod_model(
         )[:10]
     )
 
-    return CodTrainResult(
+    result = CodTrainResult(
         model_version=model_version,
         onnx_path=onnx_output_path.as_posix(),
         metadata_path=metadata_path.as_posix(),
@@ -330,10 +537,22 @@ def train_cod_model(
         train_rto_count=pos_train,
         val_metrics=val_metrics,
         test_metrics=test_metrics,
+        val_baseline_metrics=val_baseline_metrics,
+        test_baseline_metrics=test_baseline_metrics,
+        pr_auc_lift_over_baseline=round(test_metrics.pr_auc - test_baseline_metrics.pr_auc, 6),
+        recall_lift_over_baseline=round(
+            test_metrics.recall_at_target_fpr - test_baseline_metrics.recall_at_target_fpr, 6
+        ),
+        unit_economics=unit_economics,
         force_prepaid_threshold=round(force_threshold, 8),
         onnx_max_abs_diff=max_abs_diff,
         top_features=ranked_features,
+        report_path=report_output_path.as_posix() if report_output_path is not None else None,
     )
+    if report_output_path is not None:
+        report_output_path.parent.mkdir(parents=True, exist_ok=True)
+        report_output_path.write_text(_render_cod_eval_report(result), encoding="utf-8")
+    return result
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -353,6 +572,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model-version", type=str, default="cod_rto_lgbm_v1")
     parser.add_argument("--target-fpr", type=float, default=0.05)
+    parser.add_argument(
+        "--report-output",
+        type=Path,
+        default=None,
+        help="Optional Markdown evaluation report path (e.g., docs/cod_eval_report.md).",
+    )
     return parser.parse_args(argv)
 
 
@@ -364,6 +589,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.onnx_output,
         model_version=args.model_version,
         target_fpr=args.target_fpr,
+        report_output_path=args.report_output,
     )
     print(json.dumps(res.model_dump(), indent=2))
 

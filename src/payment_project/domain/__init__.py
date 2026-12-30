@@ -14,6 +14,7 @@ from payment_project.domain.models import (
     AtoRuleConfig,
     AtoVelocitySignals,
     BankDowntimeEvent,
+    BankRadarRow,
     BetaPrior,
     BreakerStatus,
     CanonicalPaymentState,
@@ -31,6 +32,7 @@ from payment_project.domain.models import (
     EvalPaymentRail,
     FailureRescueStrategy,
     FraudEvalMetrics,
+    OutboxEventRecord,
     ParsedWebhook,
     PaymentGateway,
     PaymentIntentRecord,
@@ -50,6 +52,7 @@ from payment_project.domain.models import (
     WebhookProvider,
 )
 from payment_project.domain.payments import (
+    ALLOWED_TRANSITIONS,
     STATE_RANKS,
     attempt_payment_transition,
     recommend_failure_rescue,
@@ -64,6 +67,7 @@ from payment_project.domain.routing import (
 )
 
 __all__ = [
+    "ALLOWED_TRANSITIONS",
     "ATO_MODEL_FEATURES",
     "COD_MODEL_FEATURES",
     "STATE_RANKS",
@@ -74,6 +78,7 @@ __all__ = [
     "AtoRuleConfig",
     "AtoVelocitySignals",
     "BankDowntimeEvent",
+    "BankRadarRow",
     "BetaPrior",
     "BreakerStatus",
     "CanonicalPaymentState",
@@ -93,6 +98,7 @@ __all__ = [
     "FailureRescueStrategy",
     "FraudEvalMetrics",
     "NpciPriorStore",
+    "OutboxEventRecord",
     "ParsedWebhook",
     "PaySimTxType",
     "PaymentGateway",

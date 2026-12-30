@@ -1,4 +1,4 @@
-"""Finite State Machine + SRP: Enforces monotonic payment state transitions and rescue paths."""
+"""Finite State Machine + SRP: Explicit ALLOWED_TRANSITIONS matrix and 4 HLD rescue paths."""
 
 from __future__ import annotations
 
@@ -23,21 +23,24 @@ STATE_RANKS: dict[CanonicalPaymentState, int] = {
     "CHARGEBACK_LOST": 90,
 }
 
-_ALLOWED_PREDECESSORS: dict[CanonicalPaymentState, frozenset[CanonicalPaymentState]] = {
-    "CREATED": frozenset(),
-    "ROUTED": frozenset({"CREATED"}),
-    "PENDING_2FA": frozenset({"CREATED", "ROUTED"}),
-    "AUTHORIZED": frozenset({"CREATED", "ROUTED", "PENDING_2FA"}),
-    "FAILED_BD": frozenset({"CREATED", "ROUTED", "PENDING_2FA", "AUTHORIZED"}),
-    "FAILED_TD": frozenset({"CREATED", "ROUTED", "PENDING_2FA", "AUTHORIZED"}),
-    "EXPIRED": frozenset({"CREATED", "ROUTED", "PENDING_2FA", "AUTHORIZED"}),
-    "CAPTURED": frozenset(
-        {"CREATED", "ROUTED", "PENDING_2FA", "AUTHORIZED", "FAILED_TD", "EXPIRED"}
+# Forward-only transition graph preventing illegal jumps (e.g., FAILED_BD -> REFUNDED/CAPTURED).
+ALLOWED_TRANSITIONS: dict[CanonicalPaymentState, frozenset[CanonicalPaymentState]] = {
+    "CREATED": frozenset(
+        {"ROUTED", "PENDING_2FA", "AUTHORIZED", "FAILED_BD", "FAILED_TD", "EXPIRED", "CAPTURED"}
     ),
-    "REFUNDED": frozenset({"CAPTURED"}),
-    "CHARGEBACK_OPEN": frozenset({"CAPTURED", "REFUNDED"}),
-    "CHARGEBACK_WON": frozenset({"CHARGEBACK_OPEN"}),
-    "CHARGEBACK_LOST": frozenset({"CHARGEBACK_OPEN"}),
+    "ROUTED": frozenset(
+        {"PENDING_2FA", "AUTHORIZED", "FAILED_BD", "FAILED_TD", "EXPIRED", "CAPTURED"}
+    ),
+    "PENDING_2FA": frozenset({"AUTHORIZED", "FAILED_BD", "FAILED_TD", "EXPIRED", "CAPTURED"}),
+    "AUTHORIZED": frozenset({"FAILED_BD", "FAILED_TD", "EXPIRED", "CAPTURED"}),
+    "FAILED_BD": frozenset(),
+    "FAILED_TD": frozenset({"CAPTURED"}),  # Allows late RBI/UPI capture reconciliation only.
+    "EXPIRED": frozenset({"CAPTURED"}),
+    "CAPTURED": frozenset({"REFUNDED", "CHARGEBACK_OPEN"}),
+    "REFUNDED": frozenset({"CHARGEBACK_OPEN"}),
+    "CHARGEBACK_OPEN": frozenset({"CHARGEBACK_WON", "CHARGEBACK_LOST"}),
+    "CHARGEBACK_WON": frozenset(),
+    "CHARGEBACK_LOST": frozenset(),
 }
 
 
@@ -45,7 +48,7 @@ def attempt_payment_transition(
     current_state: CanonicalPaymentState,
     incoming_state: CanonicalPaymentState,
 ) -> PaymentTransitionResult:
-    """Apply monotonic forward state transition, rejecting regressions and invalid jumps."""
+    """Enforce ALLOWED_TRANSITIONS and monotonic rank, rejecting regressions and illegal jumps."""
     current_rank = STATE_RANKS[current_state]
     incoming_rank = STATE_RANKS[incoming_state]
 
@@ -59,8 +62,8 @@ def attempt_payment_transition(
             reason="DUPLICATE_TARGET_STATE",
         )
 
-    valid_preds = _ALLOWED_PREDECESSORS[incoming_state]
-    if incoming_rank <= current_rank or current_state not in valid_preds:
+    allowed_targets = ALLOWED_TRANSITIONS[current_state]
+    if incoming_rank <= current_rank or incoming_state not in allowed_targets:
         return PaymentTransitionResult(
             applied=False,
             previous_state=current_state,

@@ -1,1 +1,1 @@
-"""API Layer (SRP): Namespace for Phase 4 FastAPI routes and non-custodial checkout schemas."""
+"""API Layer (SRP): Exports FastAPI routes and non-custodial Pydantic v2 checkout schemas."""

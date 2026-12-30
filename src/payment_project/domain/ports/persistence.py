@@ -1,4 +1,4 @@
-"""Port Contract (CQRS Write + DIP): Protocol for transactional OLTP and outbox persistence."""
+"""Port Contract (CQRS Write + DIP): Protocol for OLTP, webhook dedup, and outbox relay."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from payment_project.domain.models import (
     CanonicalPaymentState,
     CheckoutEvaluationCommand,
     CheckoutEvaluationResult,
+    OutboxEventRecord,
     PaymentIntentRecord,
     WebhookProcessingStatus,
     WebhookProvider,
@@ -19,6 +20,8 @@ from payment_project.domain.models import (
 
 class PaymentPersistencePort(Protocol):
     """Protocol for ACID OLTP writes, webhook idempotency locks, and domain outbox events."""
+
+    def ping(self) -> bool: ...
 
     def record_checkout_evaluation(
         self,
@@ -60,3 +63,13 @@ class PaymentPersistencePort(Protocol):
     ) -> bool: ...
 
     def upsert_bank_downtime(self, event: BankDowntimeEvent) -> bool: ...
+
+
+class OutboxRelayPort(Protocol):
+    """Protocol for claiming, acknowledging, and retrying transactional outbox batches."""
+
+    def claim_pending_outbox(self, limit: int) -> tuple[OutboxEventRecord, ...]: ...
+
+    def mark_outbox_relayed(self, outbox_ids: tuple[int, ...]) -> None: ...
+
+    def mark_outbox_retry(self, outbox_id: int, *, error: str, max_attempts: int) -> None: ...

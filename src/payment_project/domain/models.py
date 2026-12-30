@@ -123,6 +123,7 @@ class PgStatsSnapshot(BaseModel):
     live_bd: int = Field(default=0, ge=0)
     live_td: int = Field(default=0, ge=0)
     cusum: CusumState
+    degraded: bool = False
 
 
 class PgScoreDetail(BaseModel):
@@ -150,6 +151,7 @@ class RoutingDecision(BaseModel):
     cusum_tripped_pgs: tuple[PaymentGateway, ...]
     half_open_probed_pg: PaymentGateway | None = None
     all_pgs_tripped_fallback: bool = False
+    degraded: bool = False
     prior_source: str
     pg_details: tuple[PgScoreDetail, ...]
 
@@ -458,3 +460,32 @@ class CheckoutEvaluationResult(BaseModel):
     model_versions: dict[str, str]
     degraded_mode_flags: tuple[str, ...]
     latency_ms: float = Field(ge=0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxEventRecord:
+    """Transactional outbox record awaiting or after asynchronous OLAP relay."""
+
+    outbox_id: int
+    aggregate_type: str
+    aggregate_id: str
+    event_type: str
+    payload: dict[str, object]
+    retry_count: int
+    last_error: str | None = None
+    dead_lettered_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BankRadarRow:
+    """Aggregated OK/BD/TD breakdown for one (gateway, rail, issuer) corridor."""
+
+    gateway: str
+    payment_rail: str
+    issuer_bank_code: str
+    ok_count: int
+    bd_count: int
+    td_count: int
+    total_count: int
+    td_rate: float
+    bd_rate: float

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -20,6 +21,8 @@ from payment_project.domain.models import (
 )
 from payment_project.domain.ports.persistence import PaymentPersistencePort
 from payment_project.domain.routing import SmartGatewayRouter
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class EvaluatePaymentUseCase:
@@ -52,11 +55,25 @@ class EvaluatePaymentUseCase:
             amount_inr=command.amount_paise / 100.0,
         )
 
+    def persist_evaluation(
+        self,
+        command: CheckoutEvaluationCommand,
+        result: CheckoutEvaluationResult,
+    ) -> None:
+        """Persist checkout audit trail off the critical path without crashing workers."""
+        if self._persistence is None:
+            return
+        try:
+            self._persistence.record_checkout_evaluation(command, result)
+        except Exception as exc:
+            _LOGGER.warning("Deferred OLTP checkout persistence failed: %s", exc)
+
     def evaluate(
         self,
         command: CheckoutEvaluationCommand,
         *,
         now_ts: float | None = None,
+        defer_persistence: bool = False,
     ) -> CheckoutEvaluationResult:
         """Execute HLD 3-lane evaluation (COD vs UPI vs Cards/Netbanking) in-process."""
         start_perf = time.perf_counter()
@@ -100,6 +117,8 @@ class EvaluatePaymentUseCase:
                 )
                 routing_dec = self._router.select_gateway(r_ctx, now_ts=eval_ts)
                 model_versions["routing_prior"] = routing_dec.prior_source
+                if routing_dec.degraded:
+                    degraded_flags.append("redis_sr_fallback")
 
             if command.allow_cod_option and command.cod_signals is not None:
                 cod_dec = self._cod_gatekeeper.evaluate(command.cod_signals, cod_requested=True)
@@ -127,7 +146,7 @@ class EvaluatePaymentUseCase:
             latency_ms=latency_ms,
         )
 
-        if self._persistence is not None:
+        if not defer_persistence and self._persistence is not None:
             try:
                 self._persistence.record_checkout_evaluation(command, result)
             except Exception:
