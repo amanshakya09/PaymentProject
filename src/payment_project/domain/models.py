@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +18,37 @@ CodPolicyAction = Literal["ALLOW_COD", "FORCE_PREPAID_ONLY", "NOT_APPLICABLE"]
 PaySimTxType = Literal["TRANSFER", "CASH_OUT", "PAYMENT", "CASH_IN", "DEBIT"]
 DowntimeStatus = Literal["SCHEDULED", "ACTIVE", "RESOLVED", "CANCELLED"]
 DowntimeSeverity = Literal["HIGH", "MEDIUM", "LOW"]
+WebhookProvider = Literal["RAZORPAY", "CASHFREE", "PAYU"]
+EvalPaymentRail = Literal["UPI", "CARD", "NETBANKING", "COD"]
+CanonicalPaymentState = Literal[
+    "CREATED",
+    "ROUTED",
+    "PENDING_2FA",
+    "AUTHORIZED",
+    "FAILED_BD",
+    "FAILED_TD",
+    "EXPIRED",
+    "CAPTURED",
+    "REFUNDED",
+    "CHARGEBACK_OPEN",
+    "CHARGEBACK_WON",
+    "CHARGEBACK_LOST",
+]
+WebhookProcessingStatus = Literal[
+    "RECEIVED",
+    "PROCESSED",
+    "IGNORED_STALE",
+    "IGNORED_EVENT",
+    "QUARANTINED_INVALID_SIG",
+    "FAILED_RETRYABLE",
+]
+FailureRescueStrategy = Literal[
+    "PRE_OTP_SILENT_FALLBACK",
+    "POST_OTP_ONE_TAP_RETRY",
+    "TIMEOUT_VERIFY_BEFORE_RETRY",
+    "BD_USER_PROMPT",
+    "NO_RECOVERY_TERMINAL",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,3 +332,129 @@ class CodModelMetadata(BaseModel):
     model_version: str
     feature_names: tuple[str, ...]
     force_prepaid_threshold: float = Field(ge=0.0, le=1.0)
+
+
+@dataclass(frozen=True, slots=True)
+class RescueRecommendation:
+    """Actionable failure-rescue path respecting RBI dynamic 2FA single-use OTP/PIN rules."""
+
+    strategy: FailureRescueStrategy
+    switch_pg: bool
+    verify_first: bool
+    require_fresh_2fa: bool
+    update_cusum: bool
+    user_message: str
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentTransitionResult:
+    """Deterministic outcome of attempting a canonical payment state transition."""
+
+    applied: bool
+    previous_state: CanonicalPaymentState
+    new_state: CanonicalPaymentState
+    new_rank: int
+    status: Literal["APPLIED", "IGNORED_STALE", "NO_OP_DUPLICATE"]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentIntentRecord:
+    """Canonical non-custodial OLTP payment intent snapshot."""
+
+    payment_intent_id: UUID
+    merchant_id: str
+    idempotency_key: str
+    order_hash: str
+    account_hash: str
+    payment_rail: EvalPaymentRail
+    issuer_bank_code: str
+    amount_paise: int
+    selected_pg: PaymentGateway | None
+    canonical_state: CanonicalPaymentState
+    state_rank: int
+    last_event_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookPaymentEvent:
+    """Canonical normalized PG payment lifecycle webhook event."""
+
+    provider: WebhookProvider
+    provider_event_id: str
+    payment_intent_id: UUID | None
+    order_hash: str | None
+    event_type: str
+    target_state: CanonicalPaymentState
+    outcome: PaymentOutcome | None
+    payment_rail: PaymentRail
+    issuer_bank_code: str
+    provider_event_ts: datetime
+    payload_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedWebhook:
+    """Tagged union wrapper returned by provider webhook parser adapters."""
+
+    provider: WebhookProvider
+    provider_event_id: str
+    event_type: str
+    kind: Literal["PAYMENT", "BANK_DOWNTIME", "IGNORED"]
+    payload_sha256: str
+    payment_event: WebhookPaymentEvent | None = None
+    downtime_events: tuple[BankDowntimeEvent, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookIngestionResult:
+    """Idempotent webhook ingestion summary returned to API routes."""
+
+    status: Literal[
+        "accepted",
+        "duplicate",
+        "ignored_stale",
+        "ignored_event",
+        "invalid_signature",
+    ]
+    provider_event_id: str
+    applied_state: CanonicalPaymentState | None = None
+    downtime_events_applied: int = 0
+    rescue: RescueRecommendation | None = None
+
+
+class CheckoutEvaluationCommand(BaseModel):
+    """Non-custodial orchestration command passed from API schemas into EvaluatePaymentUseCase."""
+
+    model_config = ConfigDict(frozen=True)
+
+    merchant_id: str = Field(min_length=1, max_length=64)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    order_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    account_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    device_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    ip_subnet: str | None = None
+    payment_rail: EvalPaymentRail
+    allow_cod_option: bool = False
+    bin6: str | None = Field(default=None, pattern=r"^\d{6}$")
+    issuer_bank_code: str = Field(min_length=1, max_length=32)
+    pincode_prefix: str | None = Field(default=None, pattern=r"^\d{3}$")
+    amount_paise: int = Field(ge=0)
+    candidate_pgs: tuple[PaymentGateway, ...] = Field(min_length=1)
+    ato_signals: AtoVelocitySignals | None = None
+    cod_signals: CodCheckoutSignals | None = None
+
+
+class CheckoutEvaluationResult(BaseModel):
+    """Unified 3-pillar synchronous evaluation response produced by EvaluatePaymentUseCase."""
+
+    model_config = ConfigDict(frozen=True)
+
+    decision_id: UUID
+    payment_intent_id: UUID
+    routing: RoutingDecision | None
+    ato_guard: AtoDecision | None
+    cod_gatekeeper: CodDecision
+    model_versions: dict[str, str]
+    degraded_mode_flags: tuple[str, ...]
+    latency_ms: float = Field(ge=0.0)

@@ -1,9 +1,9 @@
 # PaymentProject — Living Roadmap
 
 ## Current Status
-- **Active Phase:** Phase 4 (Production Runtime & Sandbox Webhooks)
-- **Active Branch:** `dev` (All 3 Phase 3 ML/routing engines complete)
-- **Next Milestone:** Start Phase 4 (Docker Compose + PostgreSQL DDL/Outbox + Redis feature/downtime store + FastAPI `/v1/evaluate` & HMAC webhooks).
+- **Active Phase:** Phase 4 — Part A Complete, Part B Next (Production Runtime & Infra)
+- **Active Branch:** `feature/webhook-state-machine` (Phase 4A verified locally; ready to commit/promote)
+- **Next Milestone:** Commit/promote `feature/webhook-state-machine -> dev -> test`, then build Phase 4B (Docker Compose PostgreSQL/Redis/ClickHouse + adapters + FastAPI `/v1/evaluate` & `/v1/webhooks/{provider}`).
 
 ---
 
@@ -34,13 +34,14 @@
 - [x] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
 - [x] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
 
-## Phase 4 — Production Runtime & Sandbox Webhooks `[PENDING]`
-- [ ] Docker Compose stack (PostgreSQL + Redis + ClickHouse + FastAPI service).
-- [ ] Synchronous `POST /v1/evaluate` (`<100ms` hard budget, `<35ms` p99 target) integrating all 3 pillars with zero OLAP/LLM calls on the hot path.
-- [ ] HMAC-verified, idempotent `POST /v1/webhooks/{provider}` with Razorpay/Cashfree test sandbox validation.
-- [ ] Ingest Razorpay & Cashfree Bank Downtime Webhooks (stale-event guard, mandatory Redis TTL flags, realistic mock-payload tests) alongside TD-only CUSUM in Pillar 1.
-- [x] Enforce Hexagonal boundary checks via `import-linter` in CI (`ci-test.yml`) and add shared `tests/contract/` suites for domain ports (`PgStateStore`, `AtoScorerPort`, `DowntimeFlagPort`).
-- [ ] Extend `tests/contract/` suites to concrete Phase 4 Redis, PostgreSQL, and Razorpay/Cashfree webhook adapters.
+## Phase 4 — Production Runtime & Sandbox Webhooks `[IN PROGRESS]`
+- [ ] Docker Compose stack (PostgreSQL + Redis + ClickHouse + FastAPI service + `outbox-worker`).
+- [x] Application 3-lane orchestration (`EvaluatePaymentUseCase`) & canonical monotonic payment FSM + 4 failure rescue paths (`domain/payments/state_machine.py`).
+- [ ] Synchronous FastAPI `POST /v1/evaluate` (`<100ms` hard budget, `<35ms` p99 target) integrating all 3 pillars with zero OLAP/LLM calls on the hot path.
+- [ ] FastAPI HTTP route `POST /v1/webhooks/{provider}` wired to live PostgreSQL & Redis adapters (with Razorpay/Cashfree test sandbox validation).
+- [x] Ingest Razorpay & Cashfree payment + Bank Downtime Webhooks (`RazorpayWebhookAdapter`, `CashfreeWebhookAdapter`, `IngestWebhookUseCase`, stale-event guards, Signal A + B circuit breaker, realistic mock-payload tests & `WebhookParserPort` contracts).
+- [x] Enforce Hexagonal boundary checks via `import-linter` in CI (`ci-test.yml`) and add shared `tests/contract/` suites for domain ports (`PgStateStore`, `AtoScorerPort`, `CodScorerPort`, `DowntimeFlagPort`, `WebhookDedupPort`, `WebhookParserPort`).
+- [ ] Implement live Redis (`pg:downtime:*` mandatory TTLs) & PostgreSQL/ClickHouse adapters and extend `tests/contract/` + `tests/integration/` suites to Docker containers.
 
 ## Phase 5 — Benchmarking, Radar UI & Prod Release `[PENDING]`
 - [ ] Load testing (Locust/k6) validating `<35ms` p99 `/v1/evaluate` latency under concurrency.

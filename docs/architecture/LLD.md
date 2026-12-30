@@ -199,7 +199,7 @@ CREATE TABLE bank_downtime_events (
     window_end           TIMESTAMPTZ,
     provider_updated_at  TIMESTAMPTZ NOT NULL,       -- Stale-event monotonic guard
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (provider, external_downtime_id)
+    PRIMARY KEY (provider, external_downtime_id, payment_method, issuer_bank_code)
 );
 
 CREATE TABLE domain_outbox_events (
@@ -460,5 +460,5 @@ class BankDowntimeEvent:
   - Verifies Cashfree `x-cashfree-timestamp` + `x-cashfree-signature` HMAC digest over raw payload + timestamp.
   - Enforces **stale-event guard** via `event_time` comparison against `provider_updated_at`.
 - **Storage, Outbox & Mandatory Redis TTL:**
-  - Upserts row in `bank_downtime_events` (`PK (provider, external_downtime_id)`) **only if** `EXCLUDED.provider_updated_at > bank_downtime_events.provider_updated_at` and appends `BANK_DOWNTIME_UPDATED` into `domain_outbox_events` in the same ACID transaction.
+  - Upserts row in `bank_downtime_events` (`PK (provider, external_downtime_id, payment_method, issuer_bank_code)`) **only if** `EXCLUDED.provider_updated_at > bank_downtime_events.provider_updated_at` and appends `BANK_DOWNTIME_UPDATED` into `domain_outbox_events` in the same ACID transaction.
   - Updates `pg:downtime:{gateway}:{method}:{issuer_bank}` (`HASH`) in Redis: writes `ACTIVE` state with mandatory TTL `max(60, window_end - now)` (falling back to **`30m` default TTL** if `window_end` is `None`), or clears/expires key immediately on `RESOLVED` / `CANCELLED`. Mandatory TTL guarantees a lost resolution webhook can never lock out a healthy bank indefinitely.
