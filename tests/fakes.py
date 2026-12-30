@@ -5,14 +5,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Mapping
-from datetime import datetime
-from typing import Literal
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 from uuid import UUID
 
 import numpy as np
 from numpy.typing import NDArray
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from payment_project.adapters.db.postgres_write import (
+    SqlConnectionProtocol,
+    SqlCursorProtocol,
+)
 from payment_project.domain.cod.cod_policy import COD_MODEL_FEATURES, cod_signals_to_feature_vector
 from payment_project.domain.fraud.ato_policy import ATO_MODEL_FEATURES, signals_to_feature_vector
 from payment_project.domain.models import (
@@ -27,6 +33,7 @@ from payment_project.domain.models import (
     CodModelMetadata,
     CusumConfig,
     CusumState,
+    OutboxEventRecord,
     ParsedWebhook,
     PaymentGateway,
     PaymentIntentRecord,
@@ -240,6 +247,32 @@ class FakePersistenceStore:
         self.webhook_logs: dict[tuple[WebhookProvider, str], dict[str, object]] = {}
         self.bank_downtimes: dict[tuple[str, str, str, str], BankDowntimeEvent] = {}
         self.outbox_events: list[tuple[str, dict[str, object]]] = []
+        self._outbox_rows: list[dict[str, Any]] = []
+        self._next_outbox_id = 1
+
+    def ping(self) -> bool:
+        """Return True when healthy."""
+        return not self._fail_checkout_writes
+
+    def _append_outbox(
+        self, aggregate_type: str, aggregate_id: str, event_type: str, payload: dict[str, object]
+    ) -> None:
+        self.outbox_events.append((event_type, payload))
+        self._outbox_rows.append(
+            {
+                "outbox_id": self._next_outbox_id,
+                "aggregate_type": aggregate_type,
+                "aggregate_id": aggregate_id,
+                "event_type": event_type,
+                "payload": payload,
+                "status": "PENDING",
+                "retry_count": 0,
+                "last_error": None,
+                "dead_lettered_at": None,
+                "available_at": datetime.now(tz=UTC),
+            }
+        )
+        self._next_outbox_id += 1
 
     def record_checkout_evaluation(
         self,
@@ -264,6 +297,17 @@ class FakePersistenceStore:
             canonical_state=state,
             state_rank=STATE_RANKS[state],
             last_event_at=None,
+        )
+        self._append_outbox(
+            "PAYMENT_INTENT",
+            str(result.payment_intent_id),
+            "EVALUATION_RECORDED",
+            {
+                "payment_intent_id": str(result.payment_intent_id),
+                "selected_pg": (result.routing.selected_pg if result.routing is not None else None),
+                "payment_rail": command.payment_rail,
+                "issuer_bank_code": command.issuer_bank_code,
+            },
         )
 
     def claim_webhook_event(
@@ -334,7 +378,12 @@ class FakePersistenceStore:
             state_rank=new_rank,
             last_event_at=event_ts,
         )
-        self.outbox_events.append((outbox_event_type, outbox_payload))
+        self._append_outbox(
+            "PAYMENT_INTENT",
+            str(payment_intent_id),
+            outbox_event_type,
+            outbox_payload,
+        )
         return True
 
     def upsert_bank_downtime(self, event: BankDowntimeEvent) -> bool:
@@ -349,18 +398,62 @@ class FakePersistenceStore:
         if prev is not None and event.provider_updated_at <= prev.provider_updated_at:
             return False
         self.bank_downtimes[key] = event
-        self.outbox_events.append(
-            (
-                "BANK_DOWNTIME_UPDATED",
-                {
-                    "provider": event.provider,
-                    "external_downtime_id": event.external_downtime_id,
-                    "status": event.status,
-                    "issuer_bank_code": event.issuer_bank_code,
-                },
-            )
+        self._append_outbox(
+            "BANK_DOWNTIME",
+            f"{event.provider}:{event.external_downtime_id}",
+            "BANK_DOWNTIME_UPDATED",
+            {
+                "provider": event.provider,
+                "external_downtime_id": event.external_downtime_id,
+                "status": event.status,
+                "payment_method": event.payment_method,
+                "issuer_bank_code": event.issuer_bank_code,
+            },
         )
         return True
+
+    def claim_pending_outbox(self, limit: int) -> tuple[OutboxEventRecord, ...]:
+        """Return up to limit PENDING outbox records under a 30s claim lease."""
+        now = datetime.now(tz=UTC)
+        pending = [
+            r for r in self._outbox_rows if r["status"] == "PENDING" and r["available_at"] <= now
+        ][: max(1, limit)]
+        claimed: list[OutboxEventRecord] = []
+        for r in pending:
+            r["available_at"] = now + timedelta(seconds=30)
+            claimed.append(
+                OutboxEventRecord(
+                    outbox_id=int(r["outbox_id"]),
+                    aggregate_type=str(r["aggregate_type"]),
+                    aggregate_id=str(r["aggregate_id"]),
+                    event_type=str(r["event_type"]),
+                    payload=dict(r["payload"]),
+                    retry_count=int(r["retry_count"]),
+                    last_error=str(r["last_error"]) if r["last_error"] is not None else None,
+                    dead_lettered_at=r["dead_lettered_at"],
+                )
+            )
+        return tuple(claimed)
+
+    def mark_outbox_relayed(self, outbox_ids: tuple[int, ...]) -> None:
+        """Mark claimed outbox rows as RELAYED."""
+        id_set = set(outbox_ids)
+        for row in self._outbox_rows:
+            if int(row["outbox_id"]) in id_set:
+                row["status"] = "RELAYED"
+                row["last_error"] = None
+
+    def mark_outbox_retry(self, outbox_id: int, *, error: str, max_attempts: int) -> None:
+        """Increment retry_count with error context or dead-letter on max_attempts."""
+        now = datetime.now(tz=UTC)
+        for row in self._outbox_rows:
+            if int(row["outbox_id"]) == outbox_id:
+                row["retry_count"] = int(row["retry_count"]) + 1
+                row["last_error"] = error[:500]
+                row["available_at"] = now
+                if int(row["retry_count"]) >= max(1, max_attempts):
+                    row["status"] = "DEAD_LETTER"
+                    row["dead_lettered_at"] = now
 
 
 class FakeWebhookParser:
@@ -396,3 +489,377 @@ class FakeWebhookParser:
             kind="IGNORED",
             payload_sha256=hashlib.sha256(raw_body).hexdigest(),
         )
+
+
+class FakeRedisPipeline:
+    """In-memory Redis Pipeline executing queued hash/expire operations cleanly."""
+
+    def __init__(self, client: FakeRedisClient) -> None:
+        self._client = client
+        self._ops: list[Callable[[], object]] = []
+
+    def hgetall(self, name: str) -> FakeRedisPipeline:
+        self._ops.append(lambda: dict(self._client.hashes.get(name, {})))
+        return self
+
+    def hincrby(self, name: str, key: str, amount: int = 1) -> FakeRedisPipeline:
+        def _op() -> int:
+            bucket = self._client.hashes.setdefault(name, {})
+            new_val = int(bucket.get(key, "0")) + amount
+            bucket[key] = str(new_val)
+            return new_val
+
+        self._ops.append(_op)
+        return self
+
+    def hset(self, name: str, mapping: Mapping[str, str]) -> FakeRedisPipeline:
+        def _op() -> int:
+            bucket = self._client.hashes.setdefault(name, {})
+            bucket.update({str(k): str(v) for k, v in mapping.items()})
+            return len(mapping)
+
+        self._ops.append(_op)
+        return self
+
+    def expire(self, name: str, time: int) -> FakeRedisPipeline:
+        def _op() -> bool:
+            self._client.ttls[name] = time
+            return True
+
+        self._ops.append(_op)
+        return self
+
+    def execute(self) -> list[object]:
+        if self._client.simulate_timeout:
+            raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        return [op() for op in self._ops]
+
+
+class FakeRedisClient:
+    """In-memory behavioral fake implementing RedisClientProtocol with TTL and timeout hooks."""
+
+    def __init__(self, *, simulate_timeout: bool = False) -> None:
+        self.simulate_timeout = simulate_timeout
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.strings: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+
+    def pipeline(self, transaction: bool = False) -> FakeRedisPipeline:
+        del transaction
+        return FakeRedisPipeline(self)
+
+    def hgetall(self, name: str) -> dict[str, str]:
+        if self.simulate_timeout:
+            raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        return dict(self.hashes.get(name, {}))
+
+    def set(
+        self,
+        name: str,
+        value: str,
+        *,
+        nx: bool = False,
+        ex: int | None = None,
+    ) -> bool:
+        if self.simulate_timeout:
+            raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        if nx and name in self.strings:
+            return False
+        self.strings[name] = value
+        if ex is not None:
+            self.ttls[name] = ex
+        return True
+
+    def delete(self, *names: str) -> int:
+        if self.simulate_timeout:
+            raise RedisTimeoutError("Simulated <15ms Redis socket timeout.")
+        deleted = 0
+        for name in names:
+            if name in self.hashes:
+                del self.hashes[name]
+                self.ttls.pop(name, None)
+                deleted += 1
+        return deleted
+
+    def ping(self) -> bool:
+        return not self.simulate_timeout
+
+
+class _FakeSqlCursor:
+    """Minimal cursor returning tuples from FakeSqlConnection."""
+
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+
+class _FakeSqlConnection:
+    """In-memory SQL dispatcher supporting PostgresPaymentRepository parameterized SQL."""
+
+    def __init__(self, db: FakeSqlPool) -> None:
+        self._db = db
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        yield
+
+    def execute(self, query: Any, params: Any = None) -> SqlCursorProtocol:
+        sql = " ".join(str(query).split())
+        p = dict(params or {})
+
+        if sql == "SELECT 1":
+            return _FakeSqlCursor([(1,)])
+
+        if sql.startswith("INSERT INTO payment_intents"):
+            key = (str(p["merchant_id"]), str(p["idempotency_key"]))
+            if key not in self._db.intent_idem_keys:
+                self._db.intent_idem_keys.add(key)
+                pid = UUID(str(p["payment_intent_id"]))
+                self._db.intents[pid] = {
+                    **p,
+                    "payment_intent_id": pid,
+                    "last_event_at": None,
+                }
+            return _FakeSqlCursor([])
+
+        if sql.startswith("INSERT INTO routing_decisions"):
+            self._db.decisions.append(p)
+            return _FakeSqlCursor([])
+
+        if sql.startswith("INSERT INTO webhook_events"):
+            key_wh = (str(p["provider"]), str(p["provider_event_id"]))
+            if key_wh in self._db.webhooks:
+                return _FakeSqlCursor([])
+            self._db.webhooks[key_wh] = {**p, "id": self._db.next_id(), "status": "RECEIVED"}
+            return _FakeSqlCursor([(self._db.webhooks[key_wh]["id"],)])
+
+        if sql.startswith("UPDATE webhook_events"):
+            key_wh = (str(p["provider"]), str(p["provider_event_id"]))
+            if key_wh in self._db.webhooks:
+                self._db.webhooks[key_wh]["status"] = p["status"]
+            return _FakeSqlCursor([])
+
+        if sql.startswith("SELECT payment_intent_id, merchant_id"):
+            pid = UUID(str(p["payment_intent_id"]))
+            r = self._db.intents.get(pid)
+            if r is None:
+                return _FakeSqlCursor([])
+            return _FakeSqlCursor(
+                [
+                    (
+                        r["payment_intent_id"],
+                        r["merchant_id"],
+                        r["idempotency_key"],
+                        r["order_hash"],
+                        r["account_hash"],
+                        r["payment_rail"],
+                        r["issuer_bank_code"],
+                        r["amount_paise"],
+                        r["selected_pg"],
+                        r["canonical_state"],
+                        r["state_rank"],
+                        r["last_event_at"],
+                    )
+                ]
+            )
+
+        if sql.startswith("UPDATE payment_intents"):
+            pid = UUID(str(p["payment_intent_id"]))
+            r = self._db.intents.get(pid)
+            if r is not None and int(r["state_rank"]) < int(p["new_rank"]):
+                r["canonical_state"] = p["new_state"]
+                r["state_rank"] = int(p["new_rank"])
+                r["last_event_at"] = p["event_ts"]
+                return _FakeSqlCursor([(pid,)])
+            return _FakeSqlCursor([])
+
+        if sql.startswith("INSERT INTO bank_downtime_events"):
+            key_dt = (
+                str(p["provider"]),
+                str(p["external_downtime_id"]),
+                str(p["payment_method"]),
+                str(p["issuer_bank_code"]),
+            )
+            prev = self._db.downtimes.get(key_dt)
+            if prev is not None and p["provider_updated_at"] <= prev["provider_updated_at"]:
+                return _FakeSqlCursor([])
+            self._db.downtimes[key_dt] = p
+            return _FakeSqlCursor([(p["external_downtime_id"],)])
+
+        if sql.startswith("SELECT provider, external_downtime_id"):
+            active = [r for r in self._db.downtimes.values() if r["status"] == "ACTIVE"][
+                : int(p["limit"])
+            ]
+            return _FakeSqlCursor(
+                [
+                    (
+                        r["provider"],
+                        r["external_downtime_id"],
+                        r["status"],
+                        r["severity"],
+                        r["payment_method"],
+                        r["issuer_bank_code"],
+                        r["window_start"],
+                        r["window_end"],
+                        r["provider_updated_at"],
+                    )
+                    for r in active
+                ]
+            )
+
+        if sql.startswith("INSERT INTO domain_outbox_events"):
+            oid = self._db.next_id()
+            self._db.outbox.append(
+                {
+                    "outbox_id": oid,
+                    "aggregate_type": p["aggregate_type"],
+                    "aggregate_id": p["aggregate_id"],
+                    "event_type": p["event_type"],
+                    "payload": json.loads(str(p["payload"])),
+                    "status": "PENDING",
+                    "retry_count": 0,
+                    "last_error": None,
+                    "dead_lettered_at": None,
+                    "available_at": datetime.now(tz=UTC),
+                }
+            )
+            return _FakeSqlCursor([])
+
+        if sql.startswith("UPDATE domain_outbox_events SET available_at = NOW()"):
+            now = datetime.now(tz=UTC)
+            pending = [
+                r for r in self._db.outbox if r["status"] == "PENDING" and r["available_at"] <= now
+            ][: int(p["limit"])]
+            for r in pending:
+                r["available_at"] = now + timedelta(seconds=30)
+            return _FakeSqlCursor(
+                [
+                    (
+                        r["outbox_id"],
+                        r["aggregate_type"],
+                        r["aggregate_id"],
+                        r["event_type"],
+                        r["payload"],
+                        r["retry_count"],
+                        r["last_error"],
+                        r["dead_lettered_at"],
+                    )
+                    for r in pending
+                ]
+            )
+
+        if sql.startswith("UPDATE domain_outbox_events SET status = 'RELAYED'"):
+            id_set = set(p["ids"])
+            for r in self._db.outbox:
+                if r["outbox_id"] in id_set:
+                    r["status"] = "RELAYED"
+                    r["last_error"] = None
+            return _FakeSqlCursor([])
+
+        if sql.startswith("UPDATE domain_outbox_events SET retry_count = retry_count + 1"):
+            oid = int(p["outbox_id"])
+            max_a = int(p["max_attempts"])
+            err = str(p.get("last_error", ""))
+            now = datetime.now(tz=UTC)
+            for r in self._db.outbox:
+                if r["outbox_id"] == oid:
+                    r["retry_count"] = int(r["retry_count"]) + 1
+                    r["last_error"] = err[:500]
+                    r["available_at"] = now
+                    if int(r["retry_count"]) >= max_a:
+                        r["status"] = "DEAD_LETTER"
+                        r["dead_lettered_at"] = now
+            return _FakeSqlCursor([])
+
+        raise AssertionError(f"Unexpected SQL in FakeSqlPool: {sql}")
+
+
+class FakeSqlPool:
+    """Thread-local in-memory SQL pool backing PostgresPaymentRepository contract tests."""
+
+    def __init__(self, *, fail_connection: bool = False) -> None:
+        self.fail_connection = fail_connection
+        self.intents: dict[UUID, dict[str, Any]] = {}
+        self.intent_idem_keys: set[tuple[str, str]] = set()
+        self.decisions: list[dict[str, Any]] = []
+        self.webhooks: dict[tuple[str, str], dict[str, Any]] = {}
+        self.downtimes: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self.outbox: list[dict[str, Any]] = []
+        self._seq = 1
+
+    def next_id(self) -> int:
+        val = self._seq
+        self._seq += 1
+        return val
+
+    @contextmanager
+    def connection(self) -> Iterator[SqlConnectionProtocol]:
+        if self.fail_connection:
+            raise RuntimeError("Simulated Postgres outage.")
+        yield _FakeSqlConnection(self)
+
+
+class _FakeClickHouseResult:
+    def __init__(self, rows: list[list[Any]]) -> None:
+        self._rows = rows
+
+    @property
+    def result_rows(self) -> Sequence[Sequence[Any]]:
+        return self._rows
+
+
+class FakeClickHouseClient:
+    """In-memory behavioral fake implementing ClickHouseClientProtocol."""
+
+    def __init__(
+        self,
+        *,
+        fail_writes: bool = False,
+        poison_event_types: set[str] | None = None,
+    ) -> None:
+        self.fail_writes = fail_writes
+        self.poison_event_types = set(poison_event_types or set())
+        self.inserted_rows: list[list[Any]] = []
+
+    def ping(self) -> bool:
+        return not self.fail_writes
+
+    def insert(
+        self,
+        table: str,
+        data: Sequence[Sequence[Any]],
+        column_names: Sequence[str] | None = None,
+    ) -> None:
+        del table, column_names
+        if self.fail_writes:
+            raise RuntimeError("Simulated ClickHouse write failure.")
+        rows = [list(r) for r in data]
+        for row in rows:
+            if len(row) > 4 and str(row[4]) in self.poison_event_types:
+                raise RuntimeError(f"Simulated ClickHouse poison row failure: {row[4]}")
+        self.inserted_rows.extend(rows)
+
+    def query(
+        self,
+        query: str,
+        parameters: Mapping[str, Any] | None = None,
+    ) -> _FakeClickHouseResult:
+        del query
+        limit = int((parameters or {}).get("limit", 50))
+        grouped: dict[tuple[str, str, str], list[int]] = {}
+        for row in self.inserted_rows:
+            key = (str(row[1]), str(row[2]), str(row[3]))
+            bucket = grouped.setdefault(key, [0, 0, 0])
+            bucket[0] += int(row[7])
+            bucket[1] += int(row[8])
+            bucket[2] += int(row[9])
+        out: list[list[Any]] = [
+            [k[0], k[1], k[2], v[0], v[1], v[2]]
+            for k, v in sorted(grouped.items(), key=lambda kv: kv[1][2], reverse=True)[:limit]
+        ]
+        return _FakeClickHouseResult(out)

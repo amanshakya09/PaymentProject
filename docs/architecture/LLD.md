@@ -209,7 +209,9 @@ CREATE TABLE domain_outbox_events (
     event_type           VARCHAR(64) NOT NULL,       -- e.g. BANK_DOWNTIME_UPDATED
     payload              JSONB NOT NULL,
     status               VARCHAR(24) NOT NULL DEFAULT 'PENDING', -- PENDING | RELAYED | DEAD_LETTER
-    attempts             SMALLINT NOT NULL DEFAULT 0,
+    retry_count          INT NOT NULL DEFAULT 0,
+    last_error           TEXT,
+    dead_lettered_at     TIMESTAMPTZ,
     available_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     relayed_at           TIMESTAMPTZ
