@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -35,11 +36,14 @@ class EvaluatePaymentUseCase:
         cod_gatekeeper: CodGatekeeper,
         *,
         persistence: PaymentPersistencePort | None = None,
+        audit_enqueuer: Callable[[CheckoutEvaluationCommand, CheckoutEvaluationResult], None]
+        | None = None,
     ) -> None:
         self._router = router
         self._ato_guard = ato_guard
         self._cod_gatekeeper = cod_gatekeeper
         self._persistence = persistence
+        self._audit_enqueuer = audit_enqueuer
 
     def _light_card_signals(
         self,
@@ -61,6 +65,9 @@ class EvaluatePaymentUseCase:
         result: CheckoutEvaluationResult,
     ) -> None:
         """Persist checkout audit trail off the critical path without crashing workers."""
+        if self._audit_enqueuer is not None:
+            self._audit_enqueuer(command, result)
+            return
         if self._persistence is None:
             return
         try:

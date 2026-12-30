@@ -17,7 +17,11 @@ from payment_project.domain.models import (
     RoutingContext,
     RoutingDecision,
 )
-from payment_project.domain.ports.feature_store import DowntimeFlagPort, PgStateStore
+from payment_project.domain.ports.feature_store import (
+    BatchCorridorPort,
+    DowntimeFlagPort,
+    PgStateStore,
+)
 from payment_project.domain.routing.circuit_breaker import evaluate_corridor_breaker
 
 _BANK_CODE_TO_CANONICAL_PREFIX: dict[str, str] = {
@@ -182,22 +186,42 @@ class SmartGatewayRouter:
         any_degraded = False
 
         ts_dt = datetime.fromtimestamp(ts_now, tz=UTC)
-        for pg in unique_pgs:
-            snap = self._store.get_snapshot(
-                pg, context.payment_rail, context.issuer_bank_code, prior, now_ts=ts_now
+        dt_obj: object = self._downtime_store
+        store_obj: object = self._store
+        same_downtime_backend = dt_obj is None or dt_obj is store_obj
+        include_downtime = dt_obj is store_obj
+        batch_data = (
+            self._store.get_corridor_batch(
+                unique_pgs,
+                context.payment_rail,
+                context.issuer_bank_code,
+                prior,
+                include_downtime=include_downtime,
+                now_ts=ts_now,
             )
+            if same_downtime_backend and isinstance(self._store, BatchCorridorPort)
+            else None
+        )
+
+        for pg in unique_pgs:
+            if batch_data is not None:
+                snap, downtime_active = batch_data[pg]
+            else:
+                snap = self._store.get_snapshot(
+                    pg, context.payment_rail, context.issuer_bank_code, prior, now_ts=ts_now
+                )
+                downtime_active = (
+                    self._downtime_store.is_bank_downtime_active(
+                        pg,
+                        context.payment_rail,
+                        context.issuer_bank_code,
+                        now=ts_dt,
+                    )
+                    if self._downtime_store is not None
+                    else False
+                )
             if snap.degraded:
                 any_degraded = True
-            downtime_active = (
-                self._downtime_store.is_bank_downtime_active(
-                    pg,
-                    context.payment_rail,
-                    context.issuer_bank_code,
-                    now=ts_dt,
-                )
-                if self._downtime_store is not None
-                else False
-            )
             status = evaluate_corridor_breaker(
                 snap.cusum,
                 now_ts=ts_now,

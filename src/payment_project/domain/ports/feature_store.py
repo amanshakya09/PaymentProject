@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from payment_project.domain.models import (
     BankDowntimeEvent,
@@ -41,6 +41,22 @@ class PgStateStore(Protocol):
         now_ts: float,
         cusum_config: CusumConfig,
     ) -> PgStatsSnapshot: ...
+
+
+@runtime_checkable
+class BatchCorridorPort(Protocol):
+    """Optional single-pipeline corridor + downtime reader eliminating N+1 Redis roundtrips."""
+
+    def get_corridor_batch(
+        self,
+        pgs: tuple[PaymentGateway, ...],
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        prior: BetaPrior,
+        *,
+        include_downtime: bool = True,
+        now_ts: float | None = None,
+    ) -> dict[PaymentGateway, tuple[PgStatsSnapshot, bool]]: ...
 
 
 class DowntimeFlagPort(Protocol):

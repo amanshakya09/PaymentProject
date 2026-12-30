@@ -175,7 +175,7 @@ class SqlPoolProtocol(Protocol):
 
 def create_postgres_pool(dsn: str) -> ConnectionPool[Any]:
     """Build a bounded psycopg3 connection pool for production OLTP workers."""
-    return ConnectionPool(conninfo=dsn, min_size=1, max_size=10, open=True)
+    return ConnectionPool(conninfo=dsn, min_size=2, max_size=12, open=True)
 
 
 _GATEWAY_BY_NAME: dict[str, PaymentGateway] = {
