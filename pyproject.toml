@@ -10,6 +10,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.1",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32.0",
     "openpyxl>=3.1.5",
     "pydantic>=2.14.4",
 ]
@@ -59,6 +61,16 @@ explicit_package_bases = true
 warn_return_any = true
 warn_unused_configs = true
 
+[[tool.mypy.overrides]]
+module = [
+    "onnxruntime",
+    "sklearn",
+    "sklearn.*",
+    "onnxmltools",
+    "onnxmltools.*",
+]
+ignore_missing_imports = true
+
 [tool.coverage.run]
 source = ["src/payment_project"]
 branch = true
@@ -71,10 +83,14 @@ skip_empty = true
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
+    "lightgbm>=4.7.0",
     "mypy>=2.4.1",
+    "onnxmltools>=1.17.0",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.7",
+    "scikit-learn>=1.10.0",
+    "skl2onnx>=1.21.0",
     "types-openpyxl>=3.1.5.20261204",
 ]
