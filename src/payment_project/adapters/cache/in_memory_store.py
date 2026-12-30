@@ -38,8 +38,11 @@ class InMemoryPgStateStore:
         rail: PaymentRail,
         issuer_bank_code: str,
         prior: BetaPrior,
+        *,
+        now_ts: float | None = None,
     ) -> PgStatsSnapshot:
         """Fetch live OK/BD/TD counters and CUSUM state for a corridor."""
+        del now_ts
         key = self._key(pg, rail, issuer_bank_code)
         ok_cnt, bd_cnt, td_cnt = self._counts.get(key, [0.0, 0.0, 0.0])
         cusum = self._cusums.get(key, CusumState(mu_0=prior.baseline_td_rate))
@@ -82,4 +85,4 @@ class InMemoryPgStateStore:
             now_ts=now_ts,
             config=cusum_config,
         )
-        return self.get_snapshot(pg, rail, issuer_bank_code, prior)
+        return self.get_snapshot(pg, rail, issuer_bank_code, prior, now_ts=now_ts)

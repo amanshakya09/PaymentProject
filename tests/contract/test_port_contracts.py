@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -227,9 +226,19 @@ def test_webhook_dedup_port_contract() -> None:
 
 
 def test_redis_feature_store_contracts_ttls_and_timeout_fallback() -> None:
-    """Verify RedisFeatureStore obeys PgStateStore, Downtime TTLs, and <15ms timeout fallback."""
-    client = FakeRedisClient()
-    store = RedisFeatureStore(client, default_downtime_ttl_seconds=1800)
+    """Verify RedisFeatureStore minute-boundary clock, TTL expiry, and <15ms timeout fallback."""
+    # Fixed epoch at second :52 so +0..3s stays in Minute M and +10..12s crosses into M+1.
+    base_ts = 1_700_000_092.0
+    assert int(base_ts % 60) == 52
+    assert int((base_ts + 12.0) // 60) == int(base_ts // 60) + 1
+
+    fake_clock = [base_ts]
+    client = FakeRedisClient(clock=lambda: fake_clock[0])
+    store = RedisFeatureStore(
+        client,
+        default_downtime_ttl_seconds=1800,
+        clock=lambda: fake_clock[0],
+    )
     state_port: PgStateStore = store
     dt_port: DowntimeFlagPort = store
 
@@ -241,25 +250,30 @@ def test_redis_feature_store_contracts_ttls_and_timeout_fallback() -> None:
         source="redis_contract",
     )
     cfg = CusumConfig(slack=0.05, threshold_h=2.5, cooldown_seconds=30.0)
-    now_epoch = time.time()
 
-    # PgStateStore laws over Redis pipelined hashes (past offsets avoid future-minute bucket drift)
+    # 4 BD outcomes in Minute M (:52..:55)
     for i in range(4):
         state_port.record_outcome(
-            "RAZORPAY", "UPI", "SBI", "BD", prior, now_ts=now_epoch - 30.0 + i, cusum_config=cfg
+            "RAZORPAY", "UPI", "SBI", "BD", prior, now_ts=base_ts + i, cusum_config=cfg
         )
-    snap_bd = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    fake_clock[0] = base_ts + 3.0
+    snap_bd = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior, now_ts=base_ts + 3.0)
     assert snap_bd.live_bd == 4 and snap_bd.cusum.tripped is False
 
+    # 3 TD outcomes crossing :59 -> :00 into Minute M+1 (:02..:04)
     for i in range(3):
         state_port.record_outcome(
-            "RAZORPAY", "UPI", "SBI", "TD", prior, now_ts=now_epoch - 10.0 + i, cusum_config=cfg
+            "RAZORPAY", "UPI", "SBI", "TD", prior, now_ts=base_ts + 10.0 + i, cusum_config=cfg
         )
-    snap_td = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
-    assert snap_td.live_td == 3 and snap_td.cusum.tripped is True
+    fake_clock[0] = base_ts + 12.0
+    snap_explicit = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior, now_ts=base_ts + 12.0)
+    snap_clock = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    assert snap_explicit.live_bd == 4 and snap_explicit.live_td == 3
+    assert snap_explicit.cusum.tripped is True
+    assert snap_clock == snap_explicit
 
-    # Mandatory Redis TTL on DowntimeFlagPort (explicit window_end & open-ended 30m fallback)
-    t0 = datetime.now(tz=UTC)
+    # Mandatory Redis TTL on DowntimeFlagPort expires consistently with simulated clock
+    t0 = datetime.fromtimestamp(fake_clock[0], tz=UTC)
     open_ended = BankDowntimeEvent(
         provider="CASHFREE",
         external_downtime_id="cf_open",
@@ -275,30 +289,54 @@ def test_redis_feature_store_contracts_ttls_and_timeout_fallback() -> None:
     assert client.ttls["pg:downtime:CASHFREE:UPI:HDFC"] == 1800
     assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is True
 
-    # RESOLVED clears Redis flag cleanly
+    # Advancing fake_clock beyond 1800s evicts expired Redis TTL key cleanly
+    fake_clock[0] += 1801.0
+    assert client.hgetall("pg:downtime:CASHFREE:UPI:HDFC") == {}
+    assert (
+        dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0 + timedelta(seconds=1801))
+        is False
+    )
+
+    # Re-apply then RESOLVED clears Redis flag immediately before TTL expiry
+    t1 = datetime.fromtimestamp(fake_clock[0], tz=UTC)
     dt_port.apply_downtime_event(
         BankDowntimeEvent(
             provider="CASHFREE",
-            external_downtime_id="cf_open",
+            external_downtime_id="cf_open_2",
+            status="ACTIVE",
+            severity="HIGH",
+            payment_method="UPI",
+            issuer_bank_code="HDFC",
+            window_start=t1 - timedelta(minutes=1),
+            window_end=None,
+            provider_updated_at=t1,
+        ),
+        now=t1,
+    )
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t1) is True
+    dt_port.apply_downtime_event(
+        BankDowntimeEvent(
+            provider="CASHFREE",
+            external_downtime_id="cf_open_2",
             status="RESOLVED",
             severity="LOW",
             payment_method="UPI",
             issuer_bank_code="HDFC",
-            window_start=t0 - timedelta(minutes=1),
+            window_start=t1 - timedelta(minutes=1),
             window_end=None,
-            provider_updated_at=t0 + timedelta(seconds=10),
+            provider_updated_at=t1 + timedelta(seconds=10),
         ),
-        now=t0 + timedelta(seconds=10),
+        now=t1 + timedelta(seconds=10),
     )
-    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is False
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t1) is False
 
     # Timeout fallback (<15ms Redis degradation) safely falls back to NPCI baseline prior
     client.simulate_timeout = True
     assert store.ping() is False
-    fallback = store.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    fallback = store.get_snapshot("RAZORPAY", "UPI", "SBI", prior, now_ts=fake_clock[0])
     assert fallback.live_ok == 0 and fallback.cusum.mu_0 == prior.baseline_td_rate
     assert fallback.degraded is True
-    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is False
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t1) is False
     assert store.claim_if_unseen("RAZORPAY", "evt_any") is True
 
 
