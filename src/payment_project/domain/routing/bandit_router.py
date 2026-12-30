@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import time
+from datetime import UTC, datetime
 
 from payment_project.domain.models import (
     BetaPrior,
@@ -15,8 +16,8 @@ from payment_project.domain.models import (
     RoutingContext,
     RoutingDecision,
 )
-from payment_project.domain.ports.feature_store import PgStateStore
-from payment_project.domain.routing.cusum import breaker_status
+from payment_project.domain.ports.feature_store import DowntimeFlagPort, PgStateStore
+from payment_project.domain.routing.circuit_breaker import evaluate_corridor_breaker
 
 _BANK_CODE_TO_CANONICAL_PREFIX: dict[str, str] = {
     "AIRTEL": "airtel payments bank",
@@ -112,18 +113,20 @@ class NpciPriorStore:
 
 
 class SmartGatewayRouter:
-    """Contextual Thompson Sampling router guarded by TD-only CUSUM circuit breakers."""
+    """Contextual Thompson Sampling router guarded by multi-signal PG circuit breakers."""
 
     def __init__(
         self,
         prior_store: NpciPriorStore,
         state_store: PgStateStore,
         *,
+        downtime_store: DowntimeFlagPort | None = None,
         config: RouterConfig | None = None,
         seed: int | None = None,
     ) -> None:
         self._priors = prior_store
         self._store = state_store
+        self._downtime_store = downtime_store
         self._config = config or RouterConfig()
         self._rng = random.Random(seed)  # nosec B311
 
@@ -174,11 +177,26 @@ class SmartGatewayRouter:
         half_open_details: list[PgScoreDetail] = []
         tripped_pgs: list[PaymentGateway] = []
 
+        ts_dt = datetime.fromtimestamp(ts_now, tz=UTC)
         for pg in unique_pgs:
             snap = self._store.get_snapshot(
                 pg, context.payment_rail, context.issuer_bank_code, prior
             )
-            status = breaker_status(snap.cusum, now_ts=ts_now)
+            downtime_active = (
+                self._downtime_store.is_bank_downtime_active(
+                    pg,
+                    context.payment_rail,
+                    context.issuer_bank_code,
+                    now=ts_dt,
+                )
+                if self._downtime_store is not None
+                else False
+            )
+            status = evaluate_corridor_breaker(
+                snap.cusum,
+                now_ts=ts_now,
+                downtime_active=downtime_active,
+            )
             alpha, beta = self._effective_posterior(prior, snap, context)
             sampled = self._rng.betavariate(alpha, beta)
             mean_sr = alpha / (alpha + beta)

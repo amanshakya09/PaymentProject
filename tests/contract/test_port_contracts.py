@@ -10,6 +10,7 @@ import pytest
 
 from payment_project.adapters.cache.in_memory_store import InMemoryPgStateStore
 from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer, CodOnnxScorer
+from payment_project.adapters.webhooks import CashfreeWebhookAdapter, RazorpayWebhookAdapter
 from payment_project.domain.cod import COD_MODEL_FEATURES, CodGatekeeper
 from payment_project.domain.fraud import ATO_MODEL_FEATURES, AtoGuard
 from payment_project.domain.models import (
@@ -24,10 +25,19 @@ from payment_project.domain.ports import (
     CodScorerPort,
     DowntimeFlagPort,
     PgStateStore,
+    WebhookDedupPort,
+    WebhookParserPort,
 )
 from payment_project.ml.train_ato import train_ato_model
 from payment_project.ml.train_cod import train_cod_model
-from tests.fakes import FakeAtoScorer, FakeCodScorer, FakeDowntimeFlagStore, FakePgStateStore
+from tests.fakes import (
+    FakeAtoScorer,
+    FakeCodScorer,
+    FakeDowntimeFlagStore,
+    FakePgStateStore,
+    FakeWebhookDedupStore,
+    FakeWebhookParser,
+)
 from tests.unit.test_ato_guard import _write_synthetic_paysim_parquet
 from tests.unit.test_cod_gatekeeper import _write_synthetic_cod_orders_parquet
 
@@ -167,3 +177,34 @@ def test_cod_scorer_port_contract(tmp_path: Path, use_real_onnx: bool) -> None:
     decision = CodGatekeeper(scorer).evaluate(sig)
     assert decision.model_version == scorer.metadata.model_version
     assert decision.degraded is False
+
+
+@pytest.mark.parametrize(
+    "parser",
+    [
+        FakeWebhookParser("sec"),
+        RazorpayWebhookAdapter("sec"),
+        CashfreeWebhookAdapter("sec"),
+    ],
+)
+def test_webhook_parser_port_contract(parser: WebhookParserPort) -> None:
+    """Verify FakeWebhookParser, Razorpay, and Cashfree adapters share WebhookParserPort laws."""
+    raw = b'{"event":"unknown_test","type":"UNKNOWN_TEST"}'
+    assert parser.verify_signature({}, raw) is False
+    assert parser.verify_signature({"x-razorpay-signature": "bad"}, raw) is False
+
+    parsed = parser.parse_webhook({}, raw)
+    assert parsed.provider == parser.provider
+    assert len(parsed.payload_sha256) == 64
+    assert parsed.kind in {"PAYMENT", "BANK_DOWNTIME", "IGNORED"}
+
+    with pytest.raises(ValueError):
+        parser.parse_webhook({}, b"not-json")
+
+
+def test_webhook_dedup_port_contract() -> None:
+    """Verify WebhookDedupPort enforces claim-once semantics per (provider, event_id)."""
+    dedup: WebhookDedupPort = FakeWebhookDedupStore()
+    assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is True
+    assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is False
+    assert dedup.claim_if_unseen("CASHFREE", "evt_1") is True
