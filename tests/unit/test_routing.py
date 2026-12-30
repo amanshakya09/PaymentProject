@@ -1,29 +1,34 @@
-"""CI-safe unit tests for Pillar 1 Multi-PG routing, NPCI priors, CUSUM, and simulator."""
+"""CI-safe unit tests for Pillar 1 Hexagonal routing, priors calibration, CUSUM, and simulator."""
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
 import pytest
 from pydantic import ValidationError
 
-from payment_project.routing import (
+from payment_project.adapters.cache.in_memory_store import InMemoryPgStateStore
+from payment_project.domain.models import (
+    BankDowntimeEvent,
     BetaPrior,
     CusumConfig,
     CusumState,
-    InMemoryPgStateStore,
-    NpciPriorStore,
     RouterConfig,
     RoutingContext,
+)
+from payment_project.domain.routing import (
+    NpciPriorStore,
     SmartGatewayRouter,
     breaker_status,
-    calibrate_priors_from_npci_parquet,
+    evaluate_corridor_breaker,
+    is_downtime_event_active,
     update_cusum_state,
 )
-from payment_project.routing.simulator import main as simulator_main
-from payment_project.routing.simulator import run_routing_benchmark
+from payment_project.ml.fit_npci_priors import calibrate_priors_from_npci_parquet
+from payment_project.ml.simulate_routing import main as simulator_main
+from payment_project.ml.simulate_routing import run_routing_benchmark
 
 
 def _write_synthetic_npci_parquets(out_dir: Path) -> None:
@@ -93,7 +98,6 @@ def test_npci_prior_calibration_aliases_and_fallback(tmp_path: Path) -> None:
     assert store.bank_count == 4  # 3 remitter banks + NSDL backfilled from PSP
 
     sbi = store.get_prior("SBI")
-    # Weighted between 0.004 (weight 0.5*6700) and 0.0109 (weight 1.0*7160) -> ~0.0087
     assert 0.007 < sbi.baseline_td_rate < 0.0105
     assert sbi.alpha_0 + sbi.beta_0 == pytest.approx(100.0, abs=1e-4)
 
@@ -107,7 +111,6 @@ def test_npci_prior_calibration_aliases_and_fallback(tmp_path: Path) -> None:
     unknown = store.get_prior("UNKNOWN_BANK")
     assert unknown == store.ecosystem_default
 
-    # Missing directory gracefully falls back to cold-start prior.
     missing_store = calibrate_priors_from_npci_parquet(tmp_path / "missing")
     assert missing_store.bank_count == 0
     assert missing_store.get_prior("SBI") == missing_store.ecosystem_default
@@ -123,14 +126,12 @@ def test_cusum_ignores_business_declines_and_recovers_via_half_open() -> None:
     )
     state = CusumState(mu_0=0.01)
 
-    # 100 consecutive customer Business Declines (wrong PIN/low balance) must NOT trip!
     for idx in range(100):
         state = update_cusum_state(state, "BD", now_ts=100.0 + idx, config=cfg)
     assert state.s_pos == 0.0
     assert state.tripped is False
     assert breaker_status(state, now_ts=200.0) == "CLOSED"
 
-    # Consecutive Technical Declines accumulate (1.0 - 0.06 = +0.94 each) and trip at 3rd TD.
     state = update_cusum_state(state, "TD", now_ts=201.0, config=cfg)
     assert state.tripped is False
     state = update_cusum_state(state, "TD", now_ts=202.0, config=cfg)
@@ -140,17 +141,53 @@ def test_cusum_ignores_business_declines_and_recovers_via_half_open() -> None:
     assert breaker_status(state, now_ts=210.0) == "OPEN"
     assert breaker_status(state, now_ts=233.0) == "HALF_OPEN"
 
-    # Failed probe during HALF_OPEN re-opens cooldown.
     state = update_cusum_state(state, "TD", now_ts=233.0, config=cfg)
     assert breaker_status(state, now_ts=240.0) == "OPEN"
 
-    # After new cooldown, 2 consecutive OK probes close the breaker cleanly.
     state = update_cusum_state(state, "OK", now_ts=263.0, config=cfg)
     assert breaker_status(state, now_ts=263.5) == "HALF_OPEN"
     state = update_cusum_state(state, "OK", now_ts=264.0, config=cfg)
     assert state.tripped is False
     assert state.s_pos == 0.0
     assert breaker_status(state, now_ts=264.0) == "CLOSED"
+
+
+def test_multi_signal_circuit_breaker_downtime_rules() -> None:
+    """Verify only in-window ACTIVE downtime events trip Signal A alongside CUSUM."""
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    active_ev = BankDowntimeEvent(
+        provider="RAZORPAY",
+        external_downtime_id="down_1",
+        status="ACTIVE",
+        severity="HIGH",
+        payment_method="UPI",
+        issuer_bank_code="SBI",
+        window_start=now - timedelta(minutes=5),
+        window_end=now + timedelta(minutes=15),
+        provider_updated_at=now,
+    )
+    scheduled_ev = BankDowntimeEvent(
+        provider="CASHFREE",
+        external_downtime_id="alert_2",
+        status="SCHEDULED",
+        severity="MEDIUM",
+        payment_method="UPI",
+        issuer_bank_code="HDFC",
+        window_start=now + timedelta(hours=1),
+        window_end=now + timedelta(hours=2),
+        provider_updated_at=now,
+    )
+
+    assert is_downtime_event_active(active_ev, now=now) is True
+    assert is_downtime_event_active(scheduled_ev, now=now) is False
+    assert (
+        evaluate_corridor_breaker(CusumState(mu_0=0.01), now_ts=100.0, downtime_active=True)
+        == "OPEN"
+    )
+    assert (
+        evaluate_corridor_breaker(CusumState(mu_0=0.01), now_ts=100.0, downtime_active=False)
+        == "CLOSED"
+    )
 
 
 def test_smart_router_avoids_tripped_pg_and_handles_all_tripped_fallback() -> None:
@@ -186,7 +223,6 @@ def test_smart_router_avoids_tripped_pg_and_handles_all_tripped_fallback() -> No
         pincode_prefix="560",
     )
 
-    # Trip RAZORPAY via 3 Technical Declines at t=100..102.
     for i in range(3):
         router.record_outcome("RAZORPAY", ctx, "TD", now_ts=100.0 + i)
 
@@ -195,7 +231,6 @@ def test_smart_router_avoids_tripped_pg_and_handles_all_tripped_fallback() -> No
     assert decision.selected_pg in {"CASHFREE", "PAYU"}
     assert decision.all_pgs_tripped_fallback is False
 
-    # Trip CASHFREE and PAYU as well -> emergency all-tripped fallback still returns a valid PG.
     for i in range(3):
         router.record_outcome("CASHFREE", ctx, "TD", now_ts=110.0 + i)
         router.record_outcome("PAYU", ctx, "TD", now_ts=110.0 + i)
@@ -204,7 +239,6 @@ def test_smart_router_avoids_tripped_pg_and_handles_all_tripped_fallback() -> No
     assert emergency.all_pgs_tripped_fallback is True
     assert len(emergency.ranked_pgs) == 3
 
-    # Once RAZORPAY cooldown expires at t=162+, it enters HALF_OPEN.
     ho_decision = router.select_gateway(ctx, now_ts=165.0)
     assert ho_decision.half_open_probed_pg is not None
 

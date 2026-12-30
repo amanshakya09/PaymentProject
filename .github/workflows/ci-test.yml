@@ -39,6 +39,9 @@ jobs:
       - name: Ruff format check
         run: uv run ruff format --check .
 
+      - name: Hexagonal boundary check (import-linter)
+        run: uv run lint-imports
+
   type-check:
     name: Type Check (Mypy Strict)
     runs-on: ubuntu-latest

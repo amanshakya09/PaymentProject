@@ -8,17 +8,15 @@ import duckdb
 import numpy as np
 import pytest
 
-from payment_project.models import (
-    ATO_MODEL_FEATURES,
-    AtoGuard,
-    AtoModelMetadata,
-    AtoOnnxScorer,
-    AtoVelocitySignals,
+from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer
+from payment_project.domain.evaluation import (
     calibrate_threshold_at_fpr,
     evaluate_at_threshold,
 )
-from payment_project.models.ato_trainer import main as ato_trainer_main
-from payment_project.models.ato_trainer import train_ato_model
+from payment_project.domain.fraud import ATO_MODEL_FEATURES, AtoGuard
+from payment_project.domain.models import AtoModelMetadata, AtoVelocitySignals
+from payment_project.ml.train_ato import main as ato_trainer_main
+from payment_project.ml.train_ato import train_ato_model
 
 
 def _write_synthetic_paysim_parquet(path: Path) -> None:
@@ -135,7 +133,6 @@ def test_fraud_metrics_and_strict_fpr_calibration() -> None:
     assert metrics.tp == 2
     assert metrics.fp <= 1
 
-    # Small target_fpr where max_fp == 0 sets threshold strictly above max negative score.
     strict_thresh = calibrate_threshold_at_fpr(y_true, y_score, target_fpr=0.001)
     strict_metrics = evaluate_at_threshold(
         y_true, y_score, threshold=strict_thresh, target_fpr=0.001
@@ -168,7 +165,6 @@ def test_ato_trainer_onnx_export_and_3_layer_guard(tmp_path: Path) -> None:
     scorer = AtoOnnxScorer.from_model_dir(onnx_path)
     guard = AtoGuard(scorer)
 
-    # 1. Clean legitimate transaction -> ALLOW
     legit_sig = AtoVelocitySignals(
         hour_of_day=14,
         tx_type="CASH_OUT",
@@ -190,14 +186,12 @@ def test_ato_trainer_onnx_export_and_3_layer_guard(tmp_path: Path) -> None:
     assert allow_dec.risk_score is not None
     assert allow_dec.degraded is False
 
-    # 2. Layer 1 RBA rule triggers STEP_UP_RBA (e.g., IP subnet burst + zero amount)
     rba_sig = legit_sig.model_copy(update={"ip_subnet_tx_10m": 20, "amount_inr": 0.0})
     rba_dec = guard.evaluate(rba_sig)
     assert rba_dec.action == "STEP_UP_RBA"
     assert "IP_SUBNET_BURST_10M_RBA" in rba_dec.rule_hits
     assert "ZERO_AMOUNT_ELIGIBLE_RBA" in rba_dec.rule_hits
 
-    # 3. Layer 1 severe rule triggers BLOCK even if ONNX is clean
     block_rule_sig = legit_sig.model_copy(
         update={"device_tx_cnt_10m": 12, "device_unique_accts_24h": 6}
     )
@@ -206,7 +200,6 @@ def test_ato_trainer_onnx_export_and_3_layer_guard(tmp_path: Path) -> None:
     assert "DEVICE_BURST_10M_BLOCK" in block_rule_dec.rule_hits
     assert "SHARED_DEVICE_MULTI_ACCT_BLOCK" in block_rule_dec.rule_hits
 
-    # 4. Layer 2 ONNX fraud pattern triggers BLOCK
     fraud_sig = AtoVelocitySignals(
         hour_of_day=3,
         tx_type="TRANSFER",
@@ -224,7 +217,6 @@ def test_ato_trainer_onnx_export_and_3_layer_guard(tmp_path: Path) -> None:
     assert fraud_dec.action in {"STEP_UP_RBA", "BLOCK"}
     assert fraud_dec.risk_score is not None and fraud_dec.risk_score > (allow_dec.risk_score or 0.0)
 
-    # 5. Graceful degraded mode without ONNX scorer
     degraded_guard = AtoGuard(scorer=None)
     deg_high = degraded_guard.evaluate(legit_sig.model_copy(update={"amount_inr": 25_000.0}))
     assert deg_high.degraded is True
@@ -235,7 +227,6 @@ def test_ato_trainer_onnx_export_and_3_layer_guard(tmp_path: Path) -> None:
     assert deg_low.degraded is True
     assert deg_low.action == "ALLOW"
 
-    # 6. Contract validation errors & CLI
     bad_meta = AtoModelMetadata(
         model_version="bad",
         feature_names=("wrong_feature",),

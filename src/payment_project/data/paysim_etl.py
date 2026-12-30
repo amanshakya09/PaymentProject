@@ -1,4 +1,4 @@
-"""Out-of-core DuckDB ETL building leakage-free causal velocity and graph features from PaySim."""
+"""Feature ETL + SRP: Builds leakage-free causal PaySim velocity/graph Parquet features."""
 
 from __future__ import annotations
 

@@ -80,9 +80,60 @@ omit = ["tests/*"]
 show_missing = true
 skip_empty = true
 
+[tool.importlinter]
+root_package = "payment_project"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Hexagonal domain isolation"
+type = "forbidden"
+source_modules = ["payment_project.domain"]
+forbidden_modules = [
+    "payment_project.api",
+    "payment_project.application",
+    "payment_project.adapters",
+    "payment_project.data",
+    "payment_project.ml",
+    "fastapi",
+    "redis",
+    "psycopg",
+    "clickhouse_connect",
+    "duckdb",
+    "lightgbm",
+    "onnxruntime",
+    "openpyxl",
+    "sklearn",
+    "onnxmltools",
+]
+
+[[tool.importlinter.contracts]]
+name = "Application isolated from adapters and API"
+type = "forbidden"
+source_modules = ["payment_project.application"]
+forbidden_modules = [
+    "payment_project.api",
+    "payment_project.adapters",
+    "fastapi",
+    "redis",
+    "psycopg",
+    "clickhouse_connect",
+    "duckdb",
+    "onnxruntime",
+]
+
+[[tool.importlinter.contracts]]
+name = "Adapters isolated from API and application"
+type = "forbidden"
+source_modules = ["payment_project.adapters"]
+forbidden_modules = [
+    "payment_project.api",
+    "payment_project.application",
+]
+
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
+    "import-linter>=2.18",
     "lightgbm>=4.7.0",
     "mypy>=2.4.1",
     "onnxmltools>=1.17.0",

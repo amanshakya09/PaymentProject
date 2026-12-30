@@ -1,184 +1,114 @@
-"""Contextual Thompson Sampling Multi-PG router and state-store contracts."""
+"""Strategy Pattern + DIP: Contextual Thompson Sampling router using NPCI priors and CUSUM."""
 
 from __future__ import annotations
 
 import random
 import time
-from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from payment_project.routing.cusum import (
-    BreakerStatus,
-    CusumConfig,
-    CusumState,
+from payment_project.domain.models import (
+    BetaPrior,
+    PaymentGateway,
     PaymentOutcome,
-    breaker_status,
-    update_cusum_state,
+    PgScoreDetail,
+    PgStatsSnapshot,
+    RouterConfig,
+    RoutingContext,
+    RoutingDecision,
 )
-from payment_project.routing.priors import BetaPrior, NpciPriorStore
+from payment_project.domain.ports.feature_store import PgStateStore
+from payment_project.domain.routing.cusum import breaker_status
 
-PaymentGateway = Literal["RAZORPAY", "CASHFREE", "PAYU"]
-PaymentRail = Literal["UPI", "CARD", "NETBANKING"]
-
-
-class RoutingContext(BaseModel):
-    """Non-custodial checkout routing context passed into Pillar 1."""
-
-    model_config = ConfigDict(frozen=True)
-
-    payment_rail: PaymentRail
-    issuer_bank_code: str = Field(min_length=1, max_length=32)
-    amount_paise: int = Field(ge=0)
-    candidate_pgs: tuple[PaymentGateway, ...] = Field(min_length=1)
-    pincode_prefix: str | None = Field(default=None, pattern=r"^\d{3}$")
-
-
-class PgStatsSnapshot(BaseModel):
-    """Live sliding-window gateway counters and CUSUM state for one (PG, rail, bank) corridor."""
-
-    model_config = ConfigDict(frozen=True)
-
-    pg: PaymentGateway
-    live_ok: int = Field(default=0, ge=0)
-    live_bd: int = Field(default=0, ge=0)
-    live_td: int = Field(default=0, ge=0)
-    cusum: CusumState
-
-
-class PgScoreDetail(BaseModel):
-    """Audit detail for a single candidate PG during routing selection."""
-
-    model_config = ConfigDict(frozen=True)
-
-    pg: PaymentGateway
-    alpha: float
-    beta: float
-    mean_tech_sr: float
-    sampled_score: float
-    breaker_state: BreakerStatus
-    cusum_s_pos: float
-    eligible: bool
-
-
-class RoutingDecision(BaseModel):
-    """Pillar 1 routing output with ranked fallbacks and breaker diagnostics."""
-
-    model_config = ConfigDict(frozen=True)
-
-    selected_pg: PaymentGateway
-    ranked_pgs: tuple[PaymentGateway, ...]
-    cusum_tripped_pgs: tuple[PaymentGateway, ...]
-    half_open_probed_pg: PaymentGateway | None = None
-    all_pgs_tripped_fallback: bool = False
-    prior_source: str
-    pg_details: tuple[PgScoreDetail, ...]
+_BANK_CODE_TO_CANONICAL_PREFIX: dict[str, str] = {
+    "AIRTEL": "airtel payments bank",
+    "AIR": "airtel payments bank",
+    "AU": "au small finance bank",
+    "AXB": "axis bank",
+    "AXIS": "axis bank",
+    "BOB": "bank of baroda",
+    "BOI": "bank of india",
+    "BOM": "bank of maharashtra",
+    "CANARA": "canara bank",
+    "CNB": "canara bank",
+    "CBI": "central bank of india",
+    "DBS": "dbs bank india",
+    "EQUITAS": "equitas small finance bank",
+    "FED": "federal bank",
+    "FEDERAL": "federal bank",
+    "HDF": "hdfc bank",
+    "HDFC": "hdfc bank",
+    "HSBC": "hsbc",
+    "ICI": "icici bank",
+    "ICICI": "icici bank",
+    "IDB": "idbi bank",
+    "IDBI": "idbi bank",
+    "IDF": "idfc",
+    "IDFC": "idfc",
+    "INB": "indian bank",
+    "INDIAN": "indian bank",
+    "INDUS": "indusind bank",
+    "INDUSIND": "indusind bank",
+    "IOB": "indian overseas bank",
+    "IPPB": "india post payments bank",
+    "JIO": "jio payments bank",
+    "KKB": "kotak mahindra bank",
+    "KOTAK": "kotak mahindra bank",
+    "NSDL": "nsdl payments bank",
+    "PAYTM": "paytm payments bank",
+    "PNB": "punjab national bank",
+    "RBL": "rbl bank",
+    "SBI": "state bank of india",
+    "UCO": "uco bank",
+    "UBI": "union bank of india",
+    "UOB": "union bank of india",
+    "UNITY": "unity small finance bank",
+    "YES": "yes bank",
+}
 
 
-class RouterConfig(BaseModel):
-    """Configuration for Contextual Thompson Sampling & live-window blending."""
+class NpciPriorStore:
+    """In-memory lookup of NPCI recency-weighted bank/PSP Beta priors."""
 
-    model_config = ConfigDict(frozen=True)
-
-    live_window_cap: float = Field(default=500.0, gt=0.0)
-    high_ticket_paise: int = Field(default=5_000_000, ge=0)
-    high_ticket_td_penalty: float = Field(default=0.02, ge=0.0, le=0.5)
-    cusum: CusumConfig = Field(default_factory=CusumConfig)
-
-
-class PgStateStore(Protocol):
-    """Abstract interface implemented by InMemoryPgStateStore (tests) and Redis (runtime)."""
-
-    def get_snapshot(
+    def __init__(
         self,
-        pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
-        prior: BetaPrior,
-    ) -> PgStatsSnapshot: ...
+        bank_priors: dict[str, BetaPrior],
+        ecosystem_default: BetaPrior,
+        code_aliases: dict[str, str] | None = None,
+    ) -> None:
+        self._bank_priors = {k.lower(): v for k, v in bank_priors.items()}
+        self._ecosystem_default = ecosystem_default
+        self._code_aliases = {k.upper(): v.lower() for k, v in (code_aliases or {}).items()}
 
-    def record_outcome(
-        self,
-        pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
-        outcome: PaymentOutcome,
-        prior: BetaPrior,
-        *,
-        now_ts: float,
-        cusum_config: CusumConfig,
-    ) -> PgStatsSnapshot: ...
+    @property
+    def ecosystem_default(self) -> BetaPrior:
+        """Return volume-weighted ecosystem fallback prior."""
+        return self._ecosystem_default
 
+    @property
+    def bank_count(self) -> int:
+        """Return number of calibrated bank/PSP priors."""
+        return len(self._bank_priors)
 
-class InMemoryPgStateStore:
-    """Thread-safe/deterministic in-memory PG corridor store for tests and simulation."""
+    def get_prior(self, issuer_bank_code: str) -> BetaPrior:
+        """Resolve an issuer bank code or canonical name to its NPCI Beta prior."""
+        raw = " ".join(issuer_bank_code.split()).strip()
+        if not raw:
+            return self._ecosystem_default
 
-    def __init__(self, *, window_decay: float = 0.995) -> None:
-        if not (0.0 < window_decay <= 1.0):
-            raise ValueError("window_decay must lie in (0.0, 1.0].")
-        self._window_decay = window_decay
-        self._counts: dict[tuple[PaymentGateway, PaymentRail, str], list[float]] = {}
-        self._cusums: dict[tuple[PaymentGateway, PaymentRail, str], CusumState] = {}
+        lower = raw.lower()
+        if lower in self._bank_priors:
+            return self._bank_priors[lower]
 
-    def _key(
-        self,
-        pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
-    ) -> tuple[PaymentGateway, PaymentRail, str]:
-        return (pg, rail, issuer_bank_code.strip().upper())
+        upper = raw.upper()
+        alias_target = self._code_aliases.get(upper)
+        if alias_target and alias_target in self._bank_priors:
+            return self._bank_priors[alias_target]
 
-    def get_snapshot(
-        self,
-        pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
-        prior: BetaPrior,
-    ) -> PgStatsSnapshot:
-        """Fetch live OK/BD/TD counters and CUSUM state for a corridor."""
-        key = self._key(pg, rail, issuer_bank_code)
-        ok_cnt, bd_cnt, td_cnt = self._counts.get(key, [0.0, 0.0, 0.0])
-        cusum = self._cusums.get(key, CusumState(mu_0=prior.baseline_td_rate))
-        return PgStatsSnapshot(
-            pg=pg,
-            live_ok=round(ok_cnt),
-            live_bd=round(bd_cnt),
-            live_td=round(td_cnt),
-            cusum=cusum,
-        )
+        prefix = _BANK_CODE_TO_CANONICAL_PREFIX.get(upper, lower)
+        for name, prior in self._bank_priors.items():
+            if name == prefix or name.startswith(prefix):
+                return prior
 
-    def record_outcome(
-        self,
-        pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
-        outcome: PaymentOutcome,
-        prior: BetaPrior,
-        *,
-        now_ts: float,
-        cusum_config: CusumConfig,
-    ) -> PgStatsSnapshot:
-        """Update decayed OK/BD/TD counters and advance the TD-only CUSUM breaker."""
-        key = self._key(pg, rail, issuer_bank_code)
-        counts = self._counts.setdefault(key, [0.0, 0.0, 0.0])
-        counts[0] *= self._window_decay
-        counts[1] *= self._window_decay
-        counts[2] *= self._window_decay
-        if outcome == "OK":
-            counts[0] += 1.0
-        elif outcome == "BD":
-            counts[1] += 1.0
-        else:
-            counts[2] += 1.0
-
-        prev_cusum = self._cusums.get(key, CusumState(mu_0=prior.baseline_td_rate))
-        self._cusums[key] = update_cusum_state(
-            prev_cusum,
-            outcome,
-            now_ts=now_ts,
-            config=cusum_config,
-        )
-        return self.get_snapshot(pg, rail, issuer_bank_code, prior)
+        return self._ecosystem_default
 
 
 class SmartGatewayRouter:

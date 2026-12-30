@@ -1,4 +1,4 @@
-"""DuckDB ETL building order-grain COD/RTO features with strict point-in-time hygiene."""
+"""Feature ETL + SRP: Aggregates order-grain COD/RTO features with zero post-order leakage."""
 
 from __future__ import annotations
 

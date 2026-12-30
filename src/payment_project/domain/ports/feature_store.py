@@ -1,0 +1,55 @@
+"""Port Contract (DIP + ISP): Online PG state store and downtime flag Protocols."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Protocol
+
+from payment_project.domain.models import (
+    BankDowntimeEvent,
+    BetaPrior,
+    CusumConfig,
+    PaymentGateway,
+    PaymentOutcome,
+    PaymentRail,
+    PgStatsSnapshot,
+)
+
+
+class PgStateStore(Protocol):
+    """Protocol implemented by Redis feature store (runtime) and in-memory fakes (tests)."""
+
+    def get_snapshot(
+        self,
+        pg: PaymentGateway,
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        prior: BetaPrior,
+    ) -> PgStatsSnapshot: ...
+
+    def record_outcome(
+        self,
+        pg: PaymentGateway,
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        outcome: PaymentOutcome,
+        prior: BetaPrior,
+        *,
+        now_ts: float,
+        cusum_config: CusumConfig,
+    ) -> PgStatsSnapshot: ...
+
+
+class DowntimeFlagPort(Protocol):
+    """Protocol for reading and updating active official bank downtime flags."""
+
+    def is_bank_downtime_active(
+        self,
+        gateway: PaymentGateway,
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        *,
+        now: datetime,
+    ) -> bool: ...
+
+    def apply_downtime_event(self, event: BankDowntimeEvent, *, now: datetime) -> None: ...
