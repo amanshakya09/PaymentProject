@@ -33,7 +33,7 @@ These standing instructions apply to all sessions working in `PaymentProject`.
 
 ## 7. Coding Standards & Workflow
 - Target **Python 3.12+** with strict type hints and **Pydantic v2** schemas.
-- Organize application code into modular packages under `src/payment_project/` (`api/`, `data/`, `features/`, `models/`, `routing/`, `webhooks/`) and place unit tests under `tests/` using `pytest`.
+- Organize application code into modular Hexagonal packages under `src/payment_project/` (`api/`, `application/`, `domain/`, `adapters/`, `data/`, `ml/`) and place unit/contract/integration tests under `tests/`.
 - State a brief plan before multi-file edits and verify all changes by running commands/tests in the terminal.
 
 ## 8. Git & 4-Stage Release Rules

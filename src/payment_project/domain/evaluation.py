@@ -1,4 +1,4 @@
-"""Honest evaluation metrics for severely imbalanced fraud and RTO models."""
+"""Domain Evaluation Metrics (SRP): Pure-NumPy PR-AUC, ROC-AUC, and strict FPR calibration."""
 
 from __future__ import annotations
 
@@ -6,30 +6,8 @@ import math
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict
 
-
-class FraudEvalMetrics(BaseModel):
-    """Imbalanced binary-classification evaluation summary anchored at strict FPR."""
-
-    model_config = ConfigDict(frozen=True)
-
-    total_rows: int
-    positive_rows: int
-    negative_rows: int
-    positive_rate_pct: float
-    pr_auc: float
-    roc_auc: float
-    brier_score: float
-    target_fpr: float
-    calibrated_threshold: float
-    actual_fpr: float
-    recall_at_target_fpr: float
-    precision_at_target_fpr: float
-    tp: int
-    fp: int
-    fn: int
-    tn: int
+from payment_project.domain.models import FraudEvalMetrics
 
 
 def _average_precision_pure(y_true: NDArray[np.int32], y_score: NDArray[np.float64]) -> float:

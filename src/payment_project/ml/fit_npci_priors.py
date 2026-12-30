@@ -1,117 +1,16 @@
-"""NPCI Beta prior calibration for Multi-PG Smart Routing."""
+"""Offline Calibration + SRP: Reads cleaned NPCI Parquet via DuckDB to build NpciPriorStore."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 import duckdb
 from duckdb import ColumnExpression
 
-_BANK_CODE_TO_CANONICAL_PREFIX: dict[str, str] = {
-    "AIRTEL": "airtel payments bank",
-    "AIR": "airtel payments bank",
-    "AU": "au small finance bank",
-    "AXB": "axis bank",
-    "AXIS": "axis bank",
-    "BOB": "bank of baroda",
-    "BOI": "bank of india",
-    "BOM": "bank of maharashtra",
-    "CANARA": "canara bank",
-    "CNB": "canara bank",
-    "CBI": "central bank of india",
-    "DBS": "dbs bank india",
-    "EQUITAS": "equitas small finance bank",
-    "FED": "federal bank",
-    "FEDERAL": "federal bank",
-    "HDF": "hdfc bank",
-    "HDFC": "hdfc bank",
-    "HSBC": "hsbc",
-    "ICI": "icici bank",
-    "ICICI": "icici bank",
-    "IDB": "idbi bank",
-    "IDBI": "idbi bank",
-    "IDF": "idfc",
-    "IDFC": "idfc",
-    "INB": "indian bank",
-    "INDIAN": "indian bank",
-    "INDUS": "indusind bank",
-    "INDUSIND": "indusind bank",
-    "IOB": "indian overseas bank",
-    "IPPB": "india post payments bank",
-    "JIO": "jio payments bank",
-    "KKB": "kotak mahindra bank",
-    "KOTAK": "kotak mahindra bank",
-    "NSDL": "nsdl payments bank",
-    "PAYTM": "paytm payments bank",
-    "PNB": "punjab national bank",
-    "RBL": "rbl bank",
-    "SBI": "state bank of india",
-    "UCO": "uco bank",
-    "UBI": "union bank of india",
-    "UOB": "union bank of india",
-    "UNITY": "unity small finance bank",
-    "YES": "yes bank",
-}
-
-
-@dataclass(frozen=True)
-class BetaPrior:
-    """Calibrated Beta(alpha_0, beta_0) technical-reliability prior and baseline TD rate."""
-
-    alpha_0: float
-    beta_0: float
-    baseline_td_rate: float
-    baseline_approved_rate: float
-    source: str
-
-
-class NpciPriorStore:
-    """In-memory lookup of NPCI recency-weighted bank/PSP Beta priors."""
-
-    def __init__(
-        self,
-        bank_priors: dict[str, BetaPrior],
-        ecosystem_default: BetaPrior,
-        code_aliases: dict[str, str] | None = None,
-    ) -> None:
-        self._bank_priors = {k.lower(): v for k, v in bank_priors.items()}
-        self._ecosystem_default = ecosystem_default
-        self._code_aliases = {k.upper(): v.lower() for k, v in (code_aliases or {}).items()}
-
-    @property
-    def ecosystem_default(self) -> BetaPrior:
-        """Return volume-weighted ecosystem fallback prior."""
-        return self._ecosystem_default
-
-    @property
-    def bank_count(self) -> int:
-        """Return number of calibrated bank/PSP priors."""
-        return len(self._bank_priors)
-
-    def get_prior(self, issuer_bank_code: str) -> BetaPrior:
-        """Resolve an issuer bank code or canonical name to its NPCI Beta prior."""
-        raw = " ".join(issuer_bank_code.split()).strip()
-        if not raw:
-            return self._ecosystem_default
-
-        lower = raw.lower()
-        if lower in self._bank_priors:
-            return self._bank_priors[lower]
-
-        upper = raw.upper()
-        alias_target = self._code_aliases.get(upper)
-        if alias_target and alias_target in self._bank_priors:
-            return self._bank_priors[alias_target]
-
-        prefix = _BANK_CODE_TO_CANONICAL_PREFIX.get(upper, lower)
-        for name, prior in self._bank_priors.items():
-            if name == prefix or name.startswith(prefix):
-                return prior
-
-        return self._ecosystem_default
+from payment_project.domain.models import BetaPrior
+from payment_project.domain.routing.bandit_router import NpciPriorStore
 
 
 def _make_beta_prior(

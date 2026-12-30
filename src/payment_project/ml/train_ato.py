@@ -1,4 +1,4 @@
-"""Offline PaySim LightGBM trainer, chronological evaluator, and ONNX exporter."""
+"""Offline Trainer + SRP: Trains PaySim LightGBM ATO model, calibrates FPR, and exports ONNX."""
 
 from __future__ import annotations
 
@@ -15,16 +15,13 @@ from onnxmltools import convert_lightgbm
 from onnxmltools.convert.common.data_types import FloatTensorType
 from pydantic import BaseModel, ConfigDict
 
-from payment_project.models.ato_guard import (
-    ATO_MODEL_FEATURES,
-    AtoModelMetadata,
-    AtoOnnxScorer,
-)
-from payment_project.models.metrics import (
-    FraudEvalMetrics,
+from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer
+from payment_project.domain.evaluation import (
     calibrate_threshold_at_fpr,
     evaluate_at_threshold,
 )
+from payment_project.domain.fraud.ato_policy import ATO_MODEL_FEATURES
+from payment_project.domain.models import AtoModelMetadata, FraudEvalMetrics
 
 # Static SQL query avoiding any string interpolation (clean bandit B608).
 _LOAD_ELIGIBLE_PAYSIM_SQL = """

@@ -1,4 +1,4 @@
-"""Read-only dataset profiler for NPCI UPI Excel reports, PaySim CSV, and COD/RTO CSV."""
+"""Data Profiler + SRP: Audits read-only NPCI Excel, PaySim CSV, and COD/RTO CSV datasets."""
 
 from __future__ import annotations
 
