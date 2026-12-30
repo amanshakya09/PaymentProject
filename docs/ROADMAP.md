@@ -2,8 +2,8 @@
 
 ## Current Status
 - **Active Phase:** Phase 5 (Benchmarking, Radar UI & Prod Release)
-- **Active Branch:** `dev` (`feature/runtime-stack` verified & promoted `feature/runtime-stack -> dev -> test`)
-- **Next Milestone:** Confirm `CI - Dev` and `CI - Test` green on GitHub Actions, then create `feature/benchmarks-and-polish` off `dev` for Phase 5 (load tests, Radar UI polish, Shadow Eval, README, `v1.0.0` release).
+- **Active Branch:** `feature/benchmarks-and-polish` (ready to commit and promote `dev -> test` for `v1.0.0` release gate)
+- **Next Milestone:** Confirm `CI - Dev` and `CI - Test` green on `v1.0.0`, then trigger `Promote Test to Prod` (`release_version=1.0.0`, `confirm=PROMOTE`).
 
 ---
 
@@ -44,8 +44,8 @@
 - [x] Implement `RedisFeatureStore` (`<15ms` timeout graceful fallback & mandatory downtime TTLs), `PostgresPaymentRepository` (`FOR UPDATE SKIP LOCKED` outbox), `ClickHouseTelemetryRepo`, and `OutboxRelayService`, verified against behavioral protocol fakes.
 - [x] Run live `docker compose up` end-to-end container smoke (`tests/integration/test_live_stack_smoke.py` across Postgres 16, Redis 7, ClickHouse 24.8, FastAPI, and `outbox-worker`) + harden production audit gaps (explicit `ALLOWED_TRANSITIONS` FSM matrix, outbox `retry_count`/`last_error`/`dead_lettered_at` poison-pill isolation, non-blocking `/v1/evaluate` audit persistence & `run_in_threadpool` webhooks, SHA-256 non-custodial fix, and [docs/cod_eval_report.md](docs/cod_eval_report.md)).
 
-## Phase 5 — Benchmarking, Radar UI & Prod Release `[PENDING]`
-- [ ] Load testing (Locust/k6) validating `<35ms` p99 `/v1/evaluate` latency under concurrency.
-- [ ] ClickHouse-backed Live Bank Outage Radar UI (BD vs TD slicing) & Shadow Model v2 evaluation harness.
-- [ ] Portfolio-grade `README.md`, architecture diagrams, and benchmark report polish.
+## Phase 5 — Benchmarking, Radar UI & Prod Release `[IN PROGRESS — Ready for v1.0.0 Gate]`
+- [x] Load testing (`benchmarks/load_benchmark.py`) validating `<35ms` server p99 (`7.71-9.71ms` at `c=25/50`) and 0%-error Redis chaos degradation in [docs/benchmark_report.md](docs/benchmark_report.md).
+- [x] ClickHouse-backed Live Bank Outage Radar UI (`GET /radar`, safe `textContent` DOM + `scripts/demo_outage_sim.py`) & Shadow Model v2 ONNX evaluation harness (`ml/shadow_eval.py`) with deterministic `PROMOTE`/`REJECT` gates.
+- [x] Portfolio-grade [README.md](README.md), fresh-clone demo bootstrap (`scripts/bootstrap_demo_models.py`), `1.0.0` version alignment, and architecture/benchmark docs polish.
 - [ ] Manual `Promote Test to Prod` workflow release `v1.0.0`.

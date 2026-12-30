@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -96,12 +96,22 @@ class RedisFeatureStore:
         *,
         window_minutes: int = _SR_WINDOW_MINUTES,
         default_downtime_ttl_seconds: int = 1800,
+        circuit_cooldown_seconds: float = 5.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = client
         self._window_minutes = max(1, window_minutes)
         self._default_downtime_ttl = max(60, default_downtime_ttl_seconds)
+        self._circuit_cooldown_seconds = max(0.0, circuit_cooldown_seconds)
         self._clock = clock
+        self._open_until = 0.0
+
+    def _is_circuit_open(self) -> bool:
+        return self._circuit_cooldown_seconds > 0.0 and self._clock() < self._open_until
+
+    def _trip_circuit(self) -> None:
+        if self._circuit_cooldown_seconds > 0.0:
+            self._open_until = max(self._open_until, self._clock() + self._circuit_cooldown_seconds)
 
     def _sr_key(
         self,
@@ -126,50 +136,36 @@ class RedisFeatureStore:
     def ping(self) -> bool:
         """Check Redis liveness cleanly for readiness probes."""
         try:
-            return bool(self._client.ping())
+            ok = bool(self._client.ping())
+            if ok:
+                self._open_until = 0.0
+            return ok
         except RedisError:
+            self._trip_circuit()
             return False
 
-    def get_snapshot(
+    def _parse_corridor_slice(
         self,
         pg: PaymentGateway,
-        rail: PaymentRail,
-        issuer_bank_code: str,
         prior: BetaPrior,
-        *,
-        now_ts: float | None = None,
+        bucket_results: Sequence[object],
+        cusum_raw: object,
     ) -> PgStatsSnapshot:
-        """Read 1h pipelined SR buckets and CUSUM hash; fall back cleanly on Redis timeout."""
-        ts = self._clock() if now_ts is None else now_ts
-        now_min = int(ts // 60)
-        try:
-            pipe = self._client.pipeline(transaction=False)
-            for offset in range(self._window_minutes):
-                pipe.hgetall(self._sr_key(pg, rail, issuer_bank_code, now_min - offset))
-            pipe.hgetall(self._cusum_key(pg, rail, issuer_bank_code))
-            results = pipe.execute()
-        except (RedisError, TimeoutError, OSError):
-            return PgStatsSnapshot(
-                pg=pg,
-                live_ok=0,
-                live_bd=0,
-                live_td=0,
-                cusum=CusumState(mu_0=prior.baseline_td_rate),
-                degraded=True,
-            )
-
+        """Aggregate pipelined 1m SR buckets and CUSUM hash into PgStatsSnapshot."""
         ok_cnt = 0
         bd_cnt = 0
         td_cnt = 0
-        for raw_bucket in results[:-1]:
-            bucket = _decode_hash(raw_bucket)
+        for raw_bucket in bucket_results:
+            if not raw_bucket:
+                continue
+            bucket = raw_bucket if isinstance(raw_bucket, Mapping) else _decode_hash(raw_bucket)
             if not bucket:
                 continue
             ok_cnt += int(bucket.get("ok", "0"))
             bd_cnt += int(bucket.get("bd", "0"))
             td_cnt += int(bucket.get("td", "0"))
 
-        cusum_map = _decode_hash(results[-1]) if results else {}
+        cusum_map = _decode_hash(cusum_raw)
         if cusum_map:
             cusum = CusumState(
                 mu_0=float(cusum_map.get("mu_0", str(prior.baseline_td_rate))),
@@ -188,6 +184,111 @@ class RedisFeatureStore:
             live_td=max(0, td_cnt),
             cusum=cusum,
         )
+
+    @staticmethod
+    def _is_downtime_map_active(raw: object, *, now_epoch: float) -> bool:
+        """Evaluate whether a Redis downtime hash represents an active in-window outage."""
+        if not raw:
+            return False
+        data = _decode_hash(raw)
+        if not data or data.get("status") != "ACTIVE":
+            return False
+        start_raw = data.get("window_start_epoch")
+        if start_raw and now_epoch < float(start_raw):
+            return False
+        end_raw = data.get("window_end_epoch")
+        return not (end_raw and now_epoch > float(end_raw))
+
+    def get_corridor_batch(
+        self,
+        pgs: tuple[PaymentGateway, ...],
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        prior: BetaPrior,
+        *,
+        include_downtime: bool = True,
+        now_ts: float | None = None,
+    ) -> dict[PaymentGateway, tuple[PgStatsSnapshot, bool]]:
+        """Read all candidate PGs (1h SR buckets, CUSUM, and downtime) in 1 Redis pipeline."""
+        if self._is_circuit_open():
+            return {
+                pg: (
+                    PgStatsSnapshot(
+                        pg=pg,
+                        live_ok=0,
+                        live_bd=0,
+                        live_td=0,
+                        cusum=CusumState(mu_0=prior.baseline_td_rate),
+                        degraded=True,
+                    ),
+                    False,
+                )
+                for pg in pgs
+            }
+
+        ts = self._clock() if now_ts is None else now_ts
+        now_min = int(ts // 60)
+        bank_u = issuer_bank_code.strip().upper()
+        win = self._window_minutes
+
+        try:
+            pipe = self._client.pipeline(transaction=False)
+            for pg in pgs:
+                sr_prefix = f"sr:{pg}:{rail}:{bank_u}:"
+                for offset in range(win):
+                    pipe.hgetall(f"{sr_prefix}{now_min - offset}")
+                pipe.hgetall(f"cusum:{pg}:{rail}:{bank_u}")
+                if include_downtime:
+                    pipe.hgetall(f"pg:downtime:{pg}:{rail}:{bank_u}")
+            results = pipe.execute()
+        except (RedisError, TimeoutError, OSError):
+            self._trip_circuit()
+            return {
+                pg: (
+                    PgStatsSnapshot(
+                        pg=pg,
+                        live_ok=0,
+                        live_bd=0,
+                        live_td=0,
+                        cusum=CusumState(mu_0=prior.baseline_td_rate),
+                        degraded=True,
+                    ),
+                    False,
+                )
+                for pg in pgs
+            }
+
+        stride = win + (2 if include_downtime else 1)
+        out: dict[PaymentGateway, tuple[PgStatsSnapshot, bool]] = {}
+        for idx, pg in enumerate(pgs):
+            base = idx * stride
+            snap = self._parse_corridor_slice(
+                pg,
+                prior,
+                results[base : base + win],
+                results[base + win],
+            )
+            dt_active = (
+                self._is_downtime_map_active(results[base + win + 1], now_epoch=ts)
+                if include_downtime
+                else False
+            )
+            out[pg] = (snap, dt_active)
+        return out
+
+    def get_snapshot(
+        self,
+        pg: PaymentGateway,
+        rail: PaymentRail,
+        issuer_bank_code: str,
+        prior: BetaPrior,
+        *,
+        now_ts: float | None = None,
+    ) -> PgStatsSnapshot:
+        """Read 1h pipelined SR buckets and CUSUM hash; fall back cleanly on Redis timeout."""
+        return self.get_corridor_batch(
+            (pg,), rail, issuer_bank_code, prior, include_downtime=False, now_ts=now_ts
+        )[pg][0]
 
     def record_outcome(
         self,
@@ -213,6 +314,16 @@ class RedisFeatureStore:
         cusum_key = self._cusum_key(pg, rail, issuer_bank_code)
         field = "ok" if outcome == "OK" else ("bd" if outcome == "BD" else "td")
 
+        if self._is_circuit_open():
+            return PgStatsSnapshot(
+                pg=pg,
+                live_ok=prev.live_ok + (1 if outcome == "OK" else 0),
+                live_bd=prev.live_bd + (1 if outcome == "BD" else 0),
+                live_td=prev.live_td + (1 if outcome == "TD" else 0),
+                cusum=next_cusum,
+                degraded=True,
+            )
+
         try:
             pipe = self._client.pipeline(transaction=False)
             pipe.hincrby(sr_key, field, 1)
@@ -230,6 +341,7 @@ class RedisFeatureStore:
             pipe.expire(cusum_key, _CUSUM_TTL_SECONDS)
             pipe.execute()
         except (RedisError, TimeoutError, OSError):
+            self._trip_circuit()
             return PgStatsSnapshot(
                 pg=pg,
                 live_ok=prev.live_ok + (1 if outcome == "OK" else 0),
@@ -255,19 +367,15 @@ class RedisFeatureStore:
         now: datetime,
     ) -> bool:
         """Check whether ACTIVE official bank downtime flag exists and is still in-window."""
+        if self._is_circuit_open():
+            return False
         key = self._downtime_key(gateway, rail, issuer_bank_code)
         try:
-            data = _decode_hash(self._client.hgetall(key))
+            raw = self._client.hgetall(key)
         except (RedisError, TimeoutError, OSError):
+            self._trip_circuit()
             return False
-        if not data or data.get("status") != "ACTIVE":
-            return False
-        now_epoch = now.timestamp()
-        start_raw = data.get("window_start_epoch")
-        if start_raw and now_epoch < float(start_raw):
-            return False
-        end_raw = data.get("window_end_epoch")
-        return not (end_raw and now_epoch > float(end_raw))
+        return self._is_downtime_map_active(raw, now_epoch=now.timestamp())
 
     def apply_downtime_event(self, event: BankDowntimeEvent, *, now: datetime) -> None:
         """Update downtime hash with mandatory safety TTL (resolved/cancelled clears flag)."""
@@ -281,6 +389,8 @@ class RedisFeatureStore:
         )
         key = self._downtime_key(gateway, rail, event.issuer_bank_code)
 
+        if self._is_circuit_open():
+            return
         try:
             if event.status in {"RESOLVED", "CANCELLED"}:
                 self._client.delete(key)
@@ -316,6 +426,7 @@ class RedisFeatureStore:
             pipe.expire(key, ttl)
             pipe.execute()
         except (RedisError, TimeoutError, OSError):
+            self._trip_circuit()
             return
 
     def claim_if_unseen(
@@ -326,6 +437,8 @@ class RedisFeatureStore:
         ttl_seconds: int = 172_800,
     ) -> bool:
         """Claim webhook event ID once via Redis SET NX EX; degrade open to DB UNIQUE check."""
+        if self._is_circuit_open():
+            return True
         try:
             res = self._client.set(
                 self._dedup_key(provider, provider_event_id),
@@ -335,4 +448,5 @@ class RedisFeatureStore:
             )
             return bool(res)
         except (RedisError, TimeoutError, OSError):
+            self._trip_circuit()
             return True
