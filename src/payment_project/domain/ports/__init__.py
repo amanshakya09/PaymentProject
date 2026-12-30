@@ -10,8 +10,8 @@ from payment_project.domain.ports.inference import (
     BinaryRiskScorerPort,
     CodScorerPort,
 )
-from payment_project.domain.ports.persistence import PaymentPersistencePort
-from payment_project.domain.ports.telemetry_read import TelemetryReadPort
+from payment_project.domain.ports.persistence import OutboxRelayPort, PaymentPersistencePort
+from payment_project.domain.ports.telemetry_read import TelemetryReadPort, TelemetrySinkPort
 from payment_project.domain.ports.webhook_parser import WebhookParserPort
 
 __all__ = [
@@ -19,9 +19,11 @@ __all__ = [
     "BinaryRiskScorerPort",
     "CodScorerPort",
     "DowntimeFlagPort",
+    "OutboxRelayPort",
     "PaymentPersistencePort",
     "PgStateStore",
     "TelemetryReadPort",
+    "TelemetrySinkPort",
     "WebhookDedupPort",
     "WebhookParserPort",
 ]

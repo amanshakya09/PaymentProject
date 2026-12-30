@@ -1,9 +1,9 @@
 # PaymentProject — Living Roadmap
 
 ## Current Status
-- **Active Phase:** Phase 4 — Part A Complete, Part B Next (Production Runtime & Infra)
-- **Active Branch:** `feature/webhook-state-machine` (Phase 4A verified locally; ready to commit/promote)
-- **Next Milestone:** Commit/promote `feature/webhook-state-machine -> dev -> test`, then build Phase 4B (Docker Compose PostgreSQL/Redis/ClickHouse + adapters + FastAPI `/v1/evaluate` & `/v1/webhooks/{provider}`).
+- **Active Phase:** Phase 5 (Benchmarking, Radar UI & Prod Release)
+- **Active Branch:** `dev` (`feature/runtime-stack` verified & promoted `feature/runtime-stack -> dev -> test`)
+- **Next Milestone:** Confirm `CI - Dev` and `CI - Test` green on GitHub Actions, then create `feature/benchmarks-and-polish` off `dev` for Phase 5 (load tests, Radar UI polish, Shadow Eval, README, `v1.0.0` release).
 
 ---
 
@@ -34,14 +34,15 @@
 - [x] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
 - [x] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
 
-## Phase 4 — Production Runtime & Sandbox Webhooks `[IN PROGRESS]`
-- [ ] Docker Compose stack (PostgreSQL + Redis + ClickHouse + FastAPI service + `outbox-worker`).
+## Phase 4 — Production Runtime & Sandbox Webhooks `[DONE]`
+- [x] Docker Compose stack (`Dockerfile`, `docker-compose.yml`, `infra/postgres/init.sql`, `infra/clickhouse/init.sql`, `env.example`) for PostgreSQL 16 + Redis 7 + ClickHouse + FastAPI `api` + `outbox-worker`.
 - [x] Application 3-lane orchestration (`EvaluatePaymentUseCase`) & canonical monotonic payment FSM + 4 failure rescue paths (`domain/payments/state_machine.py`).
-- [ ] Synchronous FastAPI `POST /v1/evaluate` (`<100ms` hard budget, `<35ms` p99 target) integrating all 3 pillars with zero OLAP/LLM calls on the hot path.
-- [ ] FastAPI HTTP route `POST /v1/webhooks/{provider}` wired to live PostgreSQL & Redis adapters (with Razorpay/Cashfree test sandbox validation).
+- [x] Synchronous FastAPI `POST /v1/evaluate` (`api/routes/evaluate.py`, non-custodial `extra="forbid"` PAN/CVV guard) + `/healthz` + `/readyz` + Composition Root (`dependencies.py`).
+- [x] Raw-byte HMAC-verified, idempotent `POST /v1/webhooks/{provider}` (`api/routes/webhooks.py`) & `GET /v1/radar/banks` (`api/routes/radar.py`) tested end-to-end via FastAPI `TestClient`.
 - [x] Ingest Razorpay & Cashfree payment + Bank Downtime Webhooks (`RazorpayWebhookAdapter`, `CashfreeWebhookAdapter`, `IngestWebhookUseCase`, stale-event guards, Signal A + B circuit breaker, realistic mock-payload tests & `WebhookParserPort` contracts).
-- [x] Enforce Hexagonal boundary checks via `import-linter` in CI (`ci-test.yml`) and add shared `tests/contract/` suites for domain ports (`PgStateStore`, `AtoScorerPort`, `CodScorerPort`, `DowntimeFlagPort`, `WebhookDedupPort`, `WebhookParserPort`).
-- [ ] Implement live Redis (`pg:downtime:*` mandatory TTLs) & PostgreSQL/ClickHouse adapters and extend `tests/contract/` + `tests/integration/` suites to Docker containers.
+- [x] Enforce Hexagonal boundary checks via `import-linter` in CI (`ci-test.yml`) and add shared `tests/contract/` suites for domain ports (`PgStateStore`, `AtoScorerPort`, `CodScorerPort`, `DowntimeFlagPort`, `WebhookDedupPort`, `WebhookParserPort`, `PaymentPersistencePort`, `OutboxRelayPort`, `TelemetryReadPort`, `TelemetrySinkPort`).
+- [x] Implement `RedisFeatureStore` (`<15ms` timeout graceful fallback & mandatory downtime TTLs), `PostgresPaymentRepository` (`FOR UPDATE SKIP LOCKED` outbox), `ClickHouseTelemetryRepo`, and `OutboxRelayService`, verified against behavioral protocol fakes.
+- [x] Run live `docker compose up` end-to-end container smoke (`tests/integration/test_live_stack_smoke.py` across Postgres 16, Redis 7, ClickHouse 24.8, FastAPI, and `outbox-worker`) + harden production audit gaps (explicit `ALLOWED_TRANSITIONS` FSM matrix, outbox `retry_count`/`last_error`/`dead_lettered_at` poison-pill isolation, non-blocking `/v1/evaluate` audit persistence & `run_in_threadpool` webhooks, SHA-256 non-custodial fix, and [docs/cod_eval_report.md](docs/cod_eval_report.md)).
 
 ## Phase 5 — Benchmarking, Radar UI & Prod Release `[PENDING]`
 - [ ] Load testing (Locust/k6) validating `<35ms` p99 `/v1/evaluate` latency under concurrency.

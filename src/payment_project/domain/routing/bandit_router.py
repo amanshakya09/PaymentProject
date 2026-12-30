@@ -176,12 +176,15 @@ class SmartGatewayRouter:
         closed_details: list[PgScoreDetail] = []
         half_open_details: list[PgScoreDetail] = []
         tripped_pgs: list[PaymentGateway] = []
+        any_degraded = False
 
         ts_dt = datetime.fromtimestamp(ts_now, tz=UTC)
         for pg in unique_pgs:
             snap = self._store.get_snapshot(
                 pg, context.payment_rail, context.issuer_bank_code, prior
             )
+            if snap.degraded:
+                any_degraded = True
             downtime_active = (
                 self._downtime_store.is_bank_downtime_active(
                     pg,
@@ -261,6 +264,7 @@ class SmartGatewayRouter:
             cusum_tripped_pgs=tuple(tripped_pgs),
             half_open_probed_pg=probed_pg,
             all_pgs_tripped_fallback=all_tripped_fallback,
+            degraded=any_degraded,
             prior_source=prior.source,
             pg_details=tuple(details),
         )

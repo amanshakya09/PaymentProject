@@ -283,5 +283,21 @@ def test_cod_trainer_onnx_export_and_gatekeeper_policy(tmp_path: Path) -> None:
         scorer.predict_batch(np.zeros((1, len(COD_MODEL_FEATURES) - 1), dtype=np.float32))
 
     cli_onnx = tmp_path / "cli" / "cod.onnx"
-    train_cod_main(["--orders-parquet", str(parquet_path), "--onnx-output", str(cli_onnx)])
+    cli_report = tmp_path / "cli" / "cod_report.md"
+    train_cod_main(
+        [
+            "--orders-parquet",
+            str(parquet_path),
+            "--onnx-output",
+            str(cli_onnx),
+            "--report-output",
+            str(cli_report),
+        ]
+    )
     assert cli_onnx.is_file()
+    assert cli_report.is_file()
+    report_text = cli_report.read_text(encoding="utf-8")
+    assert "Heuristic Baseline" in report_text
+    assert "Unit-Economics Analysis" in report_text
+    assert result.test_baseline_metrics.positive_rate_pct > 0.0
+    assert result.unit_economics.flagged_orders == (result.test_metrics.tp + result.test_metrics.fp)

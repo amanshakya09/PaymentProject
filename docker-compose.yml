@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-payment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-paymentproject}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-payment} -d ${POSTGRES_DB:-paymentproject}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-paymentproject}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse_dev_pass}
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./infra/clickhouse/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PAYMENT_PROJECT_POSTGRES_DSN: postgresql://payment:payment_dev_pass@postgres:5432/paymentproject
+      PAYMENT_PROJECT_REDIS_URL: redis://redis:6379/0
+      PAYMENT_PROJECT_REDIS_TIMEOUT_MS: 15
+      PAYMENT_PROJECT_CLICKHOUSE_HOST: clickhouse
+      PAYMENT_PROJECT_CLICKHOUSE_PORT: 8123
+      PAYMENT_PROJECT_CLICKHOUSE_USER: default
+      PAYMENT_PROJECT_CLICKHOUSE_PASSWORD: clickhouse_dev_pass
+      PAYMENT_PROJECT_CLICKHOUSE_DB: paymentproject
+      PAYMENT_PROJECT_RAZORPAY_WEBHOOK_SECRET: ${PAYMENT_PROJECT_RAZORPAY_WEBHOOK_SECRET:-dev-razorpay-secret}
+      PAYMENT_PROJECT_CASHFREE_WEBHOOK_SECRET: ${PAYMENT_PROJECT_CASHFREE_WEBHOOK_SECRET:-dev-cashfree-secret}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data/processed:/app/data/processed:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  outbox-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uv", "run", "--no-dev", "--no-sync", "python", "-m", "payment_project.worker"]
+    environment:
+      PAYMENT_PROJECT_POSTGRES_DSN: postgresql://payment:payment_dev_pass@postgres:5432/paymentproject
+      PAYMENT_PROJECT_CLICKHOUSE_HOST: clickhouse
+      PAYMENT_PROJECT_CLICKHOUSE_PORT: 8123
+      PAYMENT_PROJECT_CLICKHOUSE_USER: default
+      PAYMENT_PROJECT_CLICKHOUSE_PASSWORD: clickhouse_dev_pass
+      PAYMENT_PROJECT_CLICKHOUSE_DB: paymentproject
+      PAYMENT_PROJECT_OUTBOX_POLL_INTERVAL_SECONDS: "0.2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  clickhouse_data:

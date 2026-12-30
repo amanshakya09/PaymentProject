@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import pytest
 
-from payment_project.adapters.cache.in_memory_store import InMemoryPgStateStore
+from payment_project.adapters.cache import InMemoryPgStateStore, RedisFeatureStore
+from payment_project.adapters.db import ClickHouseTelemetryRepo, PostgresPaymentRepository
 from payment_project.adapters.ml.onnx_inference import AtoOnnxScorer, CodOnnxScorer
 from payment_project.adapters.webhooks import CashfreeWebhookAdapter, RazorpayWebhookAdapter
 from payment_project.domain.cod import COD_MODEL_FEATURES, CodGatekeeper
@@ -17,14 +20,21 @@ from payment_project.domain.models import (
     AtoVelocitySignals,
     BankDowntimeEvent,
     BetaPrior,
+    CheckoutEvaluationCommand,
+    CheckoutEvaluationResult,
     CodCheckoutSignals,
+    CodDecision,
     CusumConfig,
 )
 from payment_project.domain.ports import (
     AtoScorerPort,
     CodScorerPort,
     DowntimeFlagPort,
+    OutboxRelayPort,
+    PaymentPersistencePort,
     PgStateStore,
+    TelemetryReadPort,
+    TelemetrySinkPort,
     WebhookDedupPort,
     WebhookParserPort,
 )
@@ -32,9 +42,13 @@ from payment_project.ml.train_ato import train_ato_model
 from payment_project.ml.train_cod import train_cod_model
 from tests.fakes import (
     FakeAtoScorer,
+    FakeClickHouseClient,
     FakeCodScorer,
     FakeDowntimeFlagStore,
+    FakePersistenceStore,
     FakePgStateStore,
+    FakeRedisClient,
+    FakeSqlPool,
     FakeWebhookDedupStore,
     FakeWebhookParser,
 )
@@ -204,7 +218,189 @@ def test_webhook_parser_port_contract(parser: WebhookParserPort) -> None:
 
 def test_webhook_dedup_port_contract() -> None:
     """Verify WebhookDedupPort enforces claim-once semantics per (provider, event_id)."""
-    dedup: WebhookDedupPort = FakeWebhookDedupStore()
-    assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is True
-    assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is False
-    assert dedup.claim_if_unseen("CASHFREE", "evt_1") is True
+    fake_dedup: WebhookDedupPort = FakeWebhookDedupStore()
+    redis_dedup: WebhookDedupPort = RedisFeatureStore(FakeRedisClient())
+    for dedup in (fake_dedup, redis_dedup):
+        assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is True
+        assert dedup.claim_if_unseen("RAZORPAY", "evt_1") is False
+        assert dedup.claim_if_unseen("CASHFREE", "evt_1") is True
+
+
+def test_redis_feature_store_contracts_ttls_and_timeout_fallback() -> None:
+    """Verify RedisFeatureStore obeys PgStateStore, Downtime TTLs, and <15ms timeout fallback."""
+    client = FakeRedisClient()
+    store = RedisFeatureStore(client, default_downtime_ttl_seconds=1800)
+    state_port: PgStateStore = store
+    dt_port: DowntimeFlagPort = store
+
+    prior = BetaPrior(
+        alpha_0=99.0,
+        beta_0=1.0,
+        baseline_td_rate=0.01,
+        baseline_approved_rate=0.90,
+        source="redis_contract",
+    )
+    cfg = CusumConfig(slack=0.05, threshold_h=2.5, cooldown_seconds=30.0)
+    now_epoch = time.time()
+
+    # PgStateStore laws over Redis pipelined hashes
+    for i in range(4):
+        state_port.record_outcome(
+            "RAZORPAY", "UPI", "SBI", "BD", prior, now_ts=now_epoch + i, cusum_config=cfg
+        )
+    snap_bd = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    assert snap_bd.live_bd == 4 and snap_bd.cusum.tripped is False
+
+    for i in range(3):
+        state_port.record_outcome(
+            "RAZORPAY", "UPI", "SBI", "TD", prior, now_ts=now_epoch + 10 + i, cusum_config=cfg
+        )
+    snap_td = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    assert snap_td.live_td == 3 and snap_td.cusum.tripped is True
+
+    # Mandatory Redis TTL on DowntimeFlagPort (explicit window_end & open-ended 30m fallback)
+    t0 = datetime.now(tz=UTC)
+    open_ended = BankDowntimeEvent(
+        provider="CASHFREE",
+        external_downtime_id="cf_open",
+        status="ACTIVE",
+        severity="HIGH",
+        payment_method="UPI",
+        issuer_bank_code="HDFC",
+        window_start=t0 - timedelta(minutes=1),
+        window_end=None,
+        provider_updated_at=t0,
+    )
+    dt_port.apply_downtime_event(open_ended, now=t0)
+    assert client.ttls["pg:downtime:CASHFREE:UPI:HDFC"] == 1800
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is True
+
+    # RESOLVED clears Redis flag cleanly
+    dt_port.apply_downtime_event(
+        BankDowntimeEvent(
+            provider="CASHFREE",
+            external_downtime_id="cf_open",
+            status="RESOLVED",
+            severity="LOW",
+            payment_method="UPI",
+            issuer_bank_code="HDFC",
+            window_start=t0 - timedelta(minutes=1),
+            window_end=None,
+            provider_updated_at=t0 + timedelta(seconds=10),
+        ),
+        now=t0 + timedelta(seconds=10),
+    )
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is False
+
+    # Timeout fallback (<15ms Redis degradation) safely falls back to NPCI baseline prior
+    client.simulate_timeout = True
+    assert store.ping() is False
+    fallback = store.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
+    assert fallback.live_ok == 0 and fallback.cusum.mu_0 == prior.baseline_td_rate
+    assert fallback.degraded is True
+    assert dt_port.is_bank_downtime_active("CASHFREE", "UPI", "HDFC", now=t0) is False
+    assert store.claim_if_unseen("RAZORPAY", "evt_any") is True
+
+
+def test_persistence_and_telemetry_port_contracts() -> None:
+    """Verify FakePersistenceStore and PostgresPaymentRepository share OLTP & Outbox laws."""
+    ports: list[tuple[PaymentPersistencePort, OutboxRelayPort]] = [
+        (FakePersistenceStore(), FakePersistenceStore()),  # placeholder replaced below
+    ]
+    fake_store = FakePersistenceStore()
+    pg_repo = PostgresPaymentRepository(FakeSqlPool())
+    ports = [(fake_store, fake_store), (pg_repo, pg_repo)]
+
+    t0 = datetime(2026, 12, 30, 15, 0, tzinfo=UTC)
+    for write_port, outbox_port in ports:
+        assert write_port.ping() is True
+        cmd = CheckoutEvaluationCommand(
+            merchant_id="m_contract",
+            idempotency_key="idem_c1",
+            order_hash="a" * 64,
+            account_hash="b" * 64,
+            payment_rail="COD",
+            issuer_bank_code="COD",
+            amount_paise=120_000,
+            candidate_pgs=("RAZORPAY",),
+        )
+        pid = uuid4()
+        eval_res = CheckoutEvaluationResult(
+            decision_id=uuid4(),
+            payment_intent_id=pid,
+            routing=None,
+            ato_guard=None,
+            cod_gatekeeper=CodDecision(
+                action="ALLOW_COD",
+                rto_probability=0.04,
+                rule_hits=(),
+                model_version="cod_rto_lgbm_v1",
+                degraded=False,
+            ),
+            model_versions={"cod_gatekeeper": "cod_rto_lgbm_v1"},
+            degraded_mode_flags=(),
+            latency_ms=1.2,
+        )
+        write_port.record_checkout_evaluation(cmd, eval_res)
+        intent = write_port.get_payment_intent(pid)
+        assert intent is not None and intent.canonical_state == "CREATED"
+
+        assert write_port.claim_webhook_event(
+            provider="RAZORPAY",
+            provider_event_id="evt_c1",
+            event_type="payment.captured",
+            payload_sha256="c" * 64,
+            sig_verified=True,
+        )
+        assert (
+            write_port.claim_webhook_event(
+                provider="RAZORPAY",
+                provider_event_id="evt_c1",
+                event_type="payment.captured",
+                payload_sha256="c" * 64,
+                sig_verified=True,
+            )
+            is False
+        )
+        assert (
+            write_port.apply_payment_state_update(
+                payment_intent_id=pid,
+                new_state="CAPTURED",
+                new_rank=60,
+                event_ts=t0,
+                outbox_event_type="PAYMENT_STATE_UPDATED",
+                outbox_payload={
+                    "selected_pg": "RAZORPAY",
+                    "payment_rail": "UPI",
+                    "issuer_bank_code": "SBI",
+                    "new_state": "CAPTURED",
+                },
+            )
+            is True
+        )
+        # Regressing back to PENDING_2FA (rank 30) must fail
+        assert (
+            write_port.apply_payment_state_update(
+                payment_intent_id=pid,
+                new_state="PENDING_2FA",
+                new_rank=30,
+                event_ts=t0,
+                outbox_event_type="PAYMENT_STATE_UPDATED",
+                outbox_payload={},
+            )
+            is False
+        )
+
+        # Outbox lease -> second concurrent claim gets empty -> ClickHouse sink -> relay ack
+        claimed = outbox_port.claim_pending_outbox(10)
+        assert len(claimed) == 2
+        assert outbox_port.claim_pending_outbox(10) == ()
+        ch = ClickHouseTelemetryRepo(FakeClickHouseClient())
+        sink: TelemetrySinkPort = ch
+        reader: TelemetryReadPort = ch
+        assert sink.write_outbox_events(claimed) == 2
+        outbox_port.mark_outbox_relayed(tuple(c.outbox_id for c in claimed))
+        assert outbox_port.claim_pending_outbox(10) == ()
+        radar = reader.get_bank_radar_summary()
+        assert len(radar) >= 1
+        assert any(r.ok_count == 1 and r.issuer_bank_code == "SBI" for r in radar)

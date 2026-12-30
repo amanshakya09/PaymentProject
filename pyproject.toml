@@ -9,11 +9,17 @@ description = "Non-custodial Indian digital payments reliability, UPI ATO fraud,
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "clickhouse-connect>=1.14.0",
     "duckdb>=2.0.1",
+    "fastapi>=0.170.7",
     "numpy>=2.5.5",
     "onnxruntime>=1.32.0",
     "openpyxl>=3.1.5",
+    "psycopg[binary,pool]>=3.3.11",
     "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "redis>=8.2.1",
+    "uvicorn[standard]>=0.58.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -30,6 +36,9 @@ exclude = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-markers"
+markers = [
+    "live_stack: End-to-end smoke test requiring running Docker Postgres, Redis, ClickHouse, and FastAPI stack.",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -133,6 +142,7 @@ forbidden_modules = [
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
+    "httpx>=0.29.0",
     "import-linter>=2.18",
     "lightgbm>=4.7.0",
     "mypy>=2.4.1",
