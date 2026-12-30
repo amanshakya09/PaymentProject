@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import queue
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,7 +29,13 @@ from payment_project.application import EvaluatePaymentUseCase, IngestWebhookUse
 from payment_project.config import Settings
 from payment_project.domain.cod import CodGatekeeper
 from payment_project.domain.fraud import AtoGuard
-from payment_project.domain.models import BankDowntimeEvent, PaymentGateway, PaymentRail
+from payment_project.domain.models import (
+    BankDowntimeEvent,
+    CheckoutEvaluationCommand,
+    CheckoutEvaluationResult,
+    PaymentGateway,
+    PaymentRail,
+)
 from payment_project.domain.ports import (
     DowntimeFlagPort,
     PaymentPersistencePort,
@@ -37,6 +46,51 @@ from payment_project.domain.ports import (
 from payment_project.domain.routing import NpciPriorStore, SmartGatewayRouter
 from payment_project.domain.routing.circuit_breaker import is_downtime_event_active
 from payment_project.ml.fit_npci_priors import calibrate_priors_from_npci_parquet
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _AsyncAuditQueue:
+    """Non-blocking background OLTP audit writer decoupling checkout sockets from PG fsync."""
+
+    def __init__(self, persistence: PaymentPersistencePort, *, maxsize: int = 10_000) -> None:
+        self._persistence = persistence
+        self._queue: queue.Queue[
+            tuple[CheckoutEvaluationCommand, CheckoutEvaluationResult] | None
+        ] = queue.Queue(maxsize=maxsize)
+        self._thread = threading.Thread(target=self._worker, name="audit-writer", daemon=True)
+        self._thread.start()
+
+    def enqueue(
+        self,
+        command: CheckoutEvaluationCommand,
+        result: CheckoutEvaluationResult,
+    ) -> None:
+        try:
+            self._queue.put_nowait((command, result))
+        except queue.Full:
+            _LOGGER.warning("Audit queue full; dropping non-critical OLTP checkout audit log.")
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                return
+            cmd, res = item
+            try:
+                self._persistence.record_checkout_evaluation(cmd, res)
+            except Exception as exc:
+                _LOGGER.warning("Async OLTP checkout audit write failed: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    def close(self) -> None:
+        try:
+            self._queue.put(None, timeout=0.5)
+        except queue.Full:
+            return
+        self._thread.join(timeout=2.0)
 
 
 class _InMemoryFallbackDowntimeFlags:
@@ -137,12 +191,18 @@ def build_app_container(settings: Settings | None = None) -> AppContainer:
         redis_ping = _ping_unavailable
 
     persistence: PaymentPersistencePort | None = None
+    audit_enqueuer: Callable[[CheckoutEvaluationCommand, CheckoutEvaluationResult], None] | None = (
+        None
+    )
     postgres_ping: Callable[[], bool]
     if cfg.postgres_dsn:
         pg_pool: Any = create_postgres_pool(cfg.postgres_dsn)
         pg_repo = PostgresPaymentRepository(pg_pool)
         persistence = pg_repo
         postgres_ping = pg_repo.ping
+        audit_writer = _AsyncAuditQueue(pg_repo)
+        audit_enqueuer = audit_writer.enqueue
+        cleanups.append(audit_writer.close)
         cleanups.append(pg_pool.close)
     else:
         postgres_ping = _ping_unavailable
@@ -161,7 +221,13 @@ def build_app_container(settings: Settings | None = None) -> AppContainer:
     router = SmartGatewayRouter(prior_store, state_store, downtime_store=downtime_flags)
     ato_guard = AtoGuard(ato_scorer)
     cod_gatekeeper = CodGatekeeper(cod_scorer)
-    evaluate_uc = EvaluatePaymentUseCase(router, ato_guard, cod_gatekeeper, persistence=persistence)
+    evaluate_uc = EvaluatePaymentUseCase(
+        router,
+        ato_guard,
+        cod_gatekeeper,
+        persistence=persistence,
+        audit_enqueuer=audit_enqueuer,
+    )
 
     webhook_ucs: dict[str, IngestWebhookUseCase] = {}
     if persistence is not None:
