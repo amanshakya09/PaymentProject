@@ -2,8 +2,8 @@
 
 ## Current Status
 - **Active Phase:** Phase 3 (Core Intelligence Engines — ML & Routing)
-- **Active Branch:** `dev`
-- **Next Milestone:** Phase 3 Step 2 — Pillar 2 (`Q2` Fraud) PaySim LightGBM → ONNX ATO model & 3-layer Redis guardrails.
+- **Active Branch:** `feature/ato-fraud-model` (Pillar 2 / Q2 ATO model verified locally; ready to commit)
+- **Next Milestone:** Commit/promote Pillar 2 (`feature/ato-fraud-model` -> `dev` -> `test`), then build Phase 3 Step 3 — Pillar 3 (`Q1` COD) LightGBM -> ONNX gatekeeper.
 
 ---
 
@@ -31,13 +31,15 @@
 
 ## Phase 3 — Core Intelligence Engines (ML & Routing) `[IN PROGRESS]`
 - [x] **Pillar 1:** NPCI Beta priors + TD-only CUSUM circuit breaker + Contextual Thompson Sampling simulator/evaluator.
-- [ ] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
+- [x] **Pillar 2:** PaySim LightGBM → ONNX ATO model evaluated strictly on PR-AUC and Recall @ `0.1%` FPR + Redis 3-layer policy wrapper (`ALLOW` / `STEP_UP_RBA` / `BLOCK`).
 - [ ] **Pillar 3:** COD/RTO LightGBM → ONNX gatekeeper trained on COD orders outputting `ALLOW_COD` vs `FORCE_PREPAID_ONLY`, evaluated with chronological splits and PR-AUC / calibration metrics.
 
 ## Phase 4 — Production Runtime & Sandbox Webhooks `[PENDING]`
 - [ ] Docker Compose stack (PostgreSQL + Redis + ClickHouse + FastAPI service).
 - [ ] Synchronous `POST /v1/evaluate` (`<100ms` hard budget, `<35ms` p99 target) integrating all 3 pillars with zero OLAP/LLM calls on the hot path.
 - [ ] HMAC-verified, idempotent `POST /v1/webhooks/{provider}` with Razorpay/Cashfree test sandbox validation.
+- [ ] Ingest Razorpay & Cashfree Bank Downtime Webhooks (stale-event guard, mandatory Redis TTL flags, realistic mock-payload tests) alongside TD-only CUSUM in Pillar 1.
+- [ ] Enforce Hexagonal boundary checks via `import-linter` and add shared `tests/contract/` suites (running identical assertions against both `tests/fakes.py` and real adapters) in CI.
 
 ## Phase 5 — Benchmarking, Radar UI & Prod Release `[PENDING]`
 - [ ] Load testing (Locust/k6) validating `<35ms` p99 `/v1/evaluate` latency under concurrency.

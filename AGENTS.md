@@ -49,8 +49,14 @@ These standing instructions apply to all sessions working in `PaymentProject`.
 - **Reference Docs:** Always consult `docs/PROJECT_CONTEXT.md` and `docs/DATA_HYGIENE_DECISIONS.md` before writing ETL, schema, model, or API code.
 
 ## 10. Teaching & Interview Learning Rules
-Before writing code for any new component or phase, always give a short **Learning Card**:
-1. **Plain English & Q1/Q2/Q3 Link:** Explain the idea with an everyday analogy and tie it to Q1 (COD), Q2 (Fraud), or Q3 (Gateway).
-2. **Clean Visual:** Include a simple left-to-right Mermaid diagram (`flowchart LR`) with short labels and zero overlapping arrows.
-3. **HLD & LLD Principle:** Name the exact HLD/LLD concept used and why it is crucial in payment backends.
-4. **Trade-Offs & 2026 Industry:** List crisp Pros vs. Cons and what top fintech teams are doing in 2026.
+Before writing code for any new component, module, or phase, always provide a short **Learning Card**:
+1. **Plain English & Q1/Q2/Q3 Link:** Explain the concept with an everyday analogy and tie it directly to **Q1 (COD Check)**, **Q2 (Fraud Check)**, or **Q3 (Gateway Check)**.
+2. **Clean Visual:** Use a clean left-to-right Mermaid diagram (`flowchart LR`) with short node labels and zero overlapping arrows.
+3. **HLD & LLD Principle:** Name the exact HLD/LLD principle (SOLID / design pattern) used and why it is crucial in payment backends.
+4. **Trade-Offs & 2026 Industry:** List crisp Pros vs. Cons and current 2026 fintech industry standards.
+
+## 11. LLD Code Documentation Convention
+- Keep Python files clean (no noisy line-by-line tutorial comments).
+- Every module inside `src/payment_project/` MUST start with a concise 1–2 line module docstring stating its single responsibility and the LLD pattern/principle it implements (e.g., `"""Adapter Pattern + SRP: Verifies Razorpay HMAC signatures and maps payloads to canonical domain events."""`).
+- Enforce Hexagonal inward dependency rules (`domain/` has zero imports from `api/`, `adapters/`, `fastapi`, `redis`, `psycopg`, or `clickhouse_connect`).
+- Include `tests/` in static type-checking (`mypy`) so `typing.Protocol` ports and fakes never drift.
