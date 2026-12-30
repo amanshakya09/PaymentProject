@@ -7,7 +7,12 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from payment_project.domain.models import AtoModelMetadata, AtoVelocitySignals
+from payment_project.domain.models import (
+    AtoModelMetadata,
+    AtoVelocitySignals,
+    CodCheckoutSignals,
+    CodModelMetadata,
+)
 
 
 class BinaryRiskScorerPort(Protocol):
@@ -23,3 +28,12 @@ class AtoScorerPort(BinaryRiskScorerPort, Protocol):
     def metadata(self) -> AtoModelMetadata: ...
 
     def predict_one(self, signals: AtoVelocitySignals) -> float: ...
+
+
+class CodScorerPort(BinaryRiskScorerPort, Protocol):
+    """Protocol for Pillar 3 COD/RTO scoring with metadata and single-request inference."""
+
+    @property
+    def metadata(self) -> CodModelMetadata: ...
+
+    def predict_one(self, signals: CodCheckoutSignals) -> float: ...

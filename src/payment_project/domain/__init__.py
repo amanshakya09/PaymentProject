@@ -1,5 +1,10 @@
-"""Hexagonal Domain Core (SRP + DIP): Exports pure payment, routing, fraud, and port types."""
+"""Hexagonal Domain Core (SRP + DIP): Exports pure payment, routing, fraud, and cod types."""
 
+from payment_project.domain.cod import (
+    COD_MODEL_FEATURES,
+    CodGatekeeper,
+    cod_signals_to_feature_vector,
+)
 from payment_project.domain.evaluation import calibrate_threshold_at_fpr, evaluate_at_threshold
 from payment_project.domain.fraud import ATO_MODEL_FEATURES, AtoGuard, signals_to_feature_vector
 from payment_project.domain.models import (
@@ -11,6 +16,11 @@ from payment_project.domain.models import (
     BankDowntimeEvent,
     BetaPrior,
     BreakerStatus,
+    CodCheckoutSignals,
+    CodDecision,
+    CodModelMetadata,
+    CodPolicyAction,
+    CodRuleConfig,
     CusumConfig,
     CusumState,
     DowntimeSeverity,
@@ -37,6 +47,7 @@ from payment_project.domain.routing import (
 
 __all__ = [
     "ATO_MODEL_FEATURES",
+    "COD_MODEL_FEATURES",
     "AtoDecision",
     "AtoGuard",
     "AtoModelMetadata",
@@ -46,6 +57,12 @@ __all__ = [
     "BankDowntimeEvent",
     "BetaPrior",
     "BreakerStatus",
+    "CodCheckoutSignals",
+    "CodDecision",
+    "CodGatekeeper",
+    "CodModelMetadata",
+    "CodPolicyAction",
+    "CodRuleConfig",
     "CusumConfig",
     "CusumState",
     "DowntimeSeverity",
@@ -64,6 +81,7 @@ __all__ = [
     "SmartGatewayRouter",
     "breaker_status",
     "calibrate_threshold_at_fpr",
+    "cod_signals_to_feature_vector",
     "evaluate_at_threshold",
     "evaluate_corridor_breaker",
     "is_downtime_event_active",

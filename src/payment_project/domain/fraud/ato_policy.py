@@ -138,10 +138,11 @@ class AtoGuard:
         if self._scorer is not None:
             model_version = self._scorer.metadata.model_version
             try:
-                risk_score = round(self._scorer.predict_one(signals), 6)
-                if risk_score >= self._scorer.metadata.block_threshold:
+                raw_score = self._scorer.predict_one(signals)
+                risk_score = round(raw_score, 6)
+                if raw_score >= self._scorer.metadata.block_threshold:
                     model_block = True
-                elif risk_score >= self._scorer.metadata.step_up_threshold:
+                elif raw_score >= self._scorer.metadata.step_up_threshold:
                     model_rba = True
             except Exception:
                 degraded = True

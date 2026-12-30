@@ -7,12 +7,15 @@ from datetime import datetime
 import numpy as np
 from numpy.typing import NDArray
 
+from payment_project.domain.cod.cod_policy import COD_MODEL_FEATURES, cod_signals_to_feature_vector
 from payment_project.domain.fraud.ato_policy import ATO_MODEL_FEATURES, signals_to_feature_vector
 from payment_project.domain.models import (
     AtoModelMetadata,
     AtoVelocitySignals,
     BankDowntimeEvent,
     BetaPrior,
+    CodCheckoutSignals,
+    CodModelMetadata,
     CusumConfig,
     CusumState,
     PaymentGateway,
@@ -157,3 +160,35 @@ class FakeAtoScorer:
     def predict_one(self, signals: AtoVelocitySignals) -> float:
         """Score a single request signal."""
         return float(self.predict_batch(signals_to_feature_vector(signals))[0])
+
+
+class FakeCodScorer:
+    """Deterministic fake implementing CodScorerPort for unit and LSP contract tests."""
+
+    def __init__(self, metadata: CodModelMetadata | None = None) -> None:
+        self._metadata = metadata or CodModelMetadata(
+            model_version="fake_cod_v1",
+            feature_names=COD_MODEL_FEATURES,
+            force_prepaid_threshold=0.50,
+        )
+
+    @property
+    def metadata(self) -> CodModelMetadata:
+        """Return model schema and threshold metadata."""
+        return self._metadata
+
+    def predict_batch(self, features: NDArray[np.float32]) -> NDArray[np.float64]:
+        """Score a (N, 35) float32 batch monotonically between [0.0, 1.0]."""
+        arr = np.asarray(features, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != len(COD_MODEL_FEATURES):
+            raise ValueError(
+                f"Expected shape (N, {len(COD_MODEL_FEATURES)}), got {tuple(arr.shape)}."
+            )
+        tier = np.where(np.isnan(arr[:, 19]), 1.0, arr[:, 19])
+        delivery_days = np.clip(arr[:, 18], 1.0, 7.0)
+        logit = (tier - 2.0) * 1.1 + (delivery_days - 3.5) * 0.8 - 1.2
+        return np.asarray(1.0 / (1.0 + np.exp(-logit)), dtype=np.float64)
+
+    def predict_one(self, signals: CodCheckoutSignals) -> float:
+        """Score a single COD checkout request signal."""
+        return float(self.predict_batch(cod_signals_to_feature_vector(signals))[0])
