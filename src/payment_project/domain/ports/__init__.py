@@ -1,6 +1,10 @@
 """Port Contracts (DIP + ISP): Exports typing.Protocol boundaries between domain and adapters."""
 
-from payment_project.domain.ports.feature_store import DowntimeFlagPort, PgStateStore
+from payment_project.domain.ports.feature_store import (
+    DowntimeFlagPort,
+    PgStateStore,
+    WebhookDedupPort,
+)
 from payment_project.domain.ports.inference import (
     AtoScorerPort,
     BinaryRiskScorerPort,
@@ -18,5 +22,6 @@ __all__ = [
     "PaymentPersistencePort",
     "PgStateStore",
     "TelemetryReadPort",
+    "WebhookDedupPort",
     "WebhookParserPort",
 ]

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Literal
+from uuid import UUID
 
 import numpy as np
 from numpy.typing import NDArray
@@ -14,15 +20,23 @@ from payment_project.domain.models import (
     AtoVelocitySignals,
     BankDowntimeEvent,
     BetaPrior,
+    CanonicalPaymentState,
+    CheckoutEvaluationCommand,
+    CheckoutEvaluationResult,
     CodCheckoutSignals,
     CodModelMetadata,
     CusumConfig,
     CusumState,
+    ParsedWebhook,
     PaymentGateway,
+    PaymentIntentRecord,
     PaymentOutcome,
     PaymentRail,
     PgStatsSnapshot,
+    WebhookProcessingStatus,
+    WebhookProvider,
 )
+from payment_project.domain.payments import STATE_RANKS
 from payment_project.domain.routing.circuit_breaker import is_downtime_event_active
 from payment_project.domain.routing.cusum import update_cusum_state
 
@@ -192,3 +206,193 @@ class FakeCodScorer:
     def predict_one(self, signals: CodCheckoutSignals) -> float:
         """Score a single COD checkout request signal."""
         return float(self.predict_batch(cod_signals_to_feature_vector(signals))[0])
+
+
+class FakeWebhookDedupStore:
+    """In-memory fake implementing WebhookDedupPort (emulates Redis SET NX EX)."""
+
+    def __init__(self) -> None:
+        self._seen: set[tuple[WebhookProvider, str]] = set()
+
+    def claim_if_unseen(
+        self,
+        provider: WebhookProvider,
+        provider_event_id: str,
+        *,
+        ttl_seconds: int = 172_800,
+    ) -> bool:
+        """Return True on first observation of (provider, provider_event_id), else False."""
+        del ttl_seconds
+        key = (provider, provider_event_id)
+        if key in self._seen:
+            return False
+        self._seen.add(key)
+        return True
+
+
+class FakePersistenceStore:
+    """In-memory fake implementing PaymentPersistencePort + Transactional Outbox."""
+
+    def __init__(self, *, fail_checkout_writes: bool = False) -> None:
+        self._fail_checkout_writes = fail_checkout_writes
+        self.intents: dict[UUID, PaymentIntentRecord] = {}
+        self.evaluations: list[tuple[CheckoutEvaluationCommand, CheckoutEvaluationResult]] = []
+        self.webhook_logs: dict[tuple[WebhookProvider, str], dict[str, object]] = {}
+        self.bank_downtimes: dict[tuple[str, str, str, str], BankDowntimeEvent] = {}
+        self.outbox_events: list[tuple[str, dict[str, object]]] = []
+
+    def record_checkout_evaluation(
+        self,
+        command: CheckoutEvaluationCommand,
+        result: CheckoutEvaluationResult,
+    ) -> None:
+        """Store evaluation audit record and initial CREATED/ROUTED payment intent."""
+        if self._fail_checkout_writes:
+            raise RuntimeError("Simulated OLTP persistence outage.")
+        self.evaluations.append((command, result))
+        state: CanonicalPaymentState = "ROUTED" if result.routing is not None else "CREATED"
+        self.intents[result.payment_intent_id] = PaymentIntentRecord(
+            payment_intent_id=result.payment_intent_id,
+            merchant_id=command.merchant_id,
+            idempotency_key=command.idempotency_key,
+            order_hash=command.order_hash,
+            account_hash=command.account_hash,
+            payment_rail=command.payment_rail,
+            issuer_bank_code=command.issuer_bank_code,
+            amount_paise=command.amount_paise,
+            selected_pg=result.routing.selected_pg if result.routing is not None else None,
+            canonical_state=state,
+            state_rank=STATE_RANKS[state],
+            last_event_at=None,
+        )
+
+    def claim_webhook_event(
+        self,
+        *,
+        provider: WebhookProvider,
+        provider_event_id: str,
+        event_type: str,
+        payload_sha256: str,
+        sig_verified: bool,
+    ) -> bool:
+        """Enforce unique (provider, provider_event_id) idempotency lock."""
+        key = (provider, provider_event_id)
+        if key in self.webhook_logs:
+            return False
+        self.webhook_logs[key] = {
+            "event_type": event_type,
+            "payload_sha256": payload_sha256,
+            "sig_verified": sig_verified,
+            "status": "RECEIVED",
+        }
+        return True
+
+    def mark_webhook_status(
+        self,
+        *,
+        provider: WebhookProvider,
+        provider_event_id: str,
+        status: WebhookProcessingStatus,
+        payment_intent_id: UUID | None = None,
+        failure_class: Literal["BD", "TD"] | None = None,
+    ) -> None:
+        """Update logged webhook processing outcome."""
+        entry = self.webhook_logs[(provider, provider_event_id)]
+        entry["status"] = status
+        entry["payment_intent_id"] = payment_intent_id
+        entry["failure_class"] = failure_class
+
+    def get_payment_intent(self, payment_intent_id: UUID) -> PaymentIntentRecord | None:
+        """Fetch stored payment intent by UUID."""
+        return self.intents.get(payment_intent_id)
+
+    def apply_payment_state_update(
+        self,
+        *,
+        payment_intent_id: UUID,
+        new_state: CanonicalPaymentState,
+        new_rank: int,
+        event_ts: datetime,
+        outbox_event_type: str,
+        outbox_payload: dict[str, object],
+    ) -> bool:
+        """Atomically advance intent state when monotonic rank strictly increases."""
+        intent = self.intents.get(payment_intent_id)
+        if intent is None or new_rank <= intent.state_rank:
+            return False
+        self.intents[payment_intent_id] = PaymentIntentRecord(
+            payment_intent_id=intent.payment_intent_id,
+            merchant_id=intent.merchant_id,
+            idempotency_key=intent.idempotency_key,
+            order_hash=intent.order_hash,
+            account_hash=intent.account_hash,
+            payment_rail=intent.payment_rail,
+            issuer_bank_code=intent.issuer_bank_code,
+            amount_paise=intent.amount_paise,
+            selected_pg=intent.selected_pg,
+            canonical_state=new_state,
+            state_rank=new_rank,
+            last_event_at=event_ts,
+        )
+        self.outbox_events.append((outbox_event_type, outbox_payload))
+        return True
+
+    def upsert_bank_downtime(self, event: BankDowntimeEvent) -> bool:
+        """Upsert downtime row only if newer than stored provider_updated_at, appending outbox."""
+        key = (
+            event.provider,
+            event.external_downtime_id,
+            event.payment_method,
+            event.issuer_bank_code,
+        )
+        prev = self.bank_downtimes.get(key)
+        if prev is not None and event.provider_updated_at <= prev.provider_updated_at:
+            return False
+        self.bank_downtimes[key] = event
+        self.outbox_events.append(
+            (
+                "BANK_DOWNTIME_UPDATED",
+                {
+                    "provider": event.provider,
+                    "external_downtime_id": event.external_downtime_id,
+                    "status": event.status,
+                    "issuer_bank_code": event.issuer_bank_code,
+                },
+            )
+        )
+        return True
+
+
+class FakeWebhookParser:
+    """In-memory fake implementing WebhookParserPort for LSP contract verification."""
+
+    def __init__(self, secret: str = "fake-secret", provider: WebhookProvider = "PAYU") -> None:
+        self._secret = secret.encode("utf-8")
+        self._provider = provider
+
+    @property
+    def provider(self) -> WebhookProvider:
+        """Return configured fake provider."""
+        return self._provider
+
+    def verify_signature(self, headers: Mapping[str, str], raw_body: bytes) -> bool:
+        """Check x-fake-signature HMAC-SHA256 hex digest."""
+        sig = next((v for k, v in headers.items() if k.lower() == "x-fake-signature"), "")
+        if not sig:
+            return False
+        expected = hmac.new(self._secret, raw_body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig.lower())
+
+    def parse_webhook(self, headers: Mapping[str, str], raw_body: bytes) -> ParsedWebhook:
+        """Parse minimal JSON object into ParsedWebhook."""
+        del headers
+        data = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object.")
+        return ParsedWebhook(
+            provider=self._provider,
+            provider_event_id=str(data.get("id", "evt_fake")),
+            event_type=str(data.get("event", "unknown")),
+            kind="IGNORED",
+            payload_sha256=hashlib.sha256(raw_body).hexdigest(),
+        )

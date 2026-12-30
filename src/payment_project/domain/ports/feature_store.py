@@ -1,4 +1,4 @@
-"""Port Contract (DIP + ISP): Online PG state store and downtime flag Protocols."""
+"""Port Contract (DIP + ISP): Online PG state store, downtime flag, and dedup Protocols."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from payment_project.domain.models import (
     PaymentOutcome,
     PaymentRail,
     PgStatsSnapshot,
+    WebhookProvider,
 )
 
 
@@ -53,3 +54,15 @@ class DowntimeFlagPort(Protocol):
     ) -> bool: ...
 
     def apply_downtime_event(self, event: BankDowntimeEvent, *, now: datetime) -> None: ...
+
+
+class WebhookDedupPort(Protocol):
+    """Protocol for Redis fast-path webhook duplicate suppression (SET NX EX)."""
+
+    def claim_if_unseen(
+        self,
+        provider: WebhookProvider,
+        provider_event_id: str,
+        *,
+        ttl_seconds: int = 172_800,
+    ) -> bool: ...
