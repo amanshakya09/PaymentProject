@@ -1,6 +1,6 @@
 # PaymentProject — Low-Level Design (LLD)
 
-> Phase 1B architecture specification. Governed by [PROJECT_CONTEXT.md](../PROJECT_CONTEXT.md), [DATA_HYGIENE_DECISIONS.md](../DATA_HYGIENE_DECISIONS.md), and [AGENTS.md](../../AGENTS.md).
+> Architecture implementation specification. Governed by [HLD.md](./HLD.md), [PROJECT_CONTEXT.md](../PROJECT_CONTEXT.md), [DATA_HYGIENE_DECISIONS.md](../DATA_HYGIENE_DECISIONS.md), and [AGENTS.md](../../AGENTS.md).
 
 ---
 
@@ -188,9 +188,38 @@ CREATE TABLE delayed_labels (
     source               VARCHAR(32) NOT NULL
 );
 
+CREATE TABLE bank_downtime_events (
+    provider             VARCHAR(24) NOT NULL,       -- RAZORPAY | CASHFREE
+    external_downtime_id VARCHAR(128) NOT NULL,      -- e.g. Razorpay down_xxx or Cashfree alert ID
+    status               VARCHAR(16) NOT NULL,       -- SCHEDULED | ACTIVE | RESOLVED | CANCELLED
+    severity             VARCHAR(16) NOT NULL,       -- HIGH | MEDIUM | LOW
+    payment_method       VARCHAR(24) NOT NULL,       -- UPI | NETBANKING | CARD
+    issuer_bank_code     VARCHAR(16) NOT NULL,
+    window_start         TIMESTAMPTZ NOT NULL,
+    window_end           TIMESTAMPTZ,
+    provider_updated_at  TIMESTAMPTZ NOT NULL,       -- Stale-event monotonic guard
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (provider, external_downtime_id)
+);
+
+CREATE TABLE domain_outbox_events (
+    outbox_id            BIGSERIAL PRIMARY KEY,
+    aggregate_type       VARCHAR(32) NOT NULL,       -- PAYMENT_INTENT | BANK_DOWNTIME
+    aggregate_id         VARCHAR(128) NOT NULL,
+    event_type           VARCHAR(64) NOT NULL,       -- e.g. BANK_DOWNTIME_UPDATED
+    payload              JSONB NOT NULL,
+    status               VARCHAR(24) NOT NULL DEFAULT 'PENDING', -- PENDING | RELAYED | DEAD_LETTER
+    attempts             SMALLINT NOT NULL DEFAULT 0,
+    available_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    relayed_at           TIMESTAMPTZ
+);
+
 CREATE INDEX idx_pi_account_created ON payment_intents (account_hash, created_at DESC);
 CREATE INDEX idx_wh_intent ON webhook_events (payment_intent_id, received_at DESC);
 CREATE INDEX idx_labels_order_time ON delayed_labels (order_hash, event_time DESC);
+CREATE INDEX idx_downtime_lookup ON bank_downtime_events (payment_method, issuer_bank_code, status);
+CREATE INDEX idx_outbox_pending ON domain_outbox_events (available_at, outbox_id) WHERE status = 'PENDING';
 ```
 
 ---
@@ -211,6 +240,7 @@ Bucketed counters (`HASH` / `INCRBY`) avoid unbounded `ZSET` memory scans on hig
 | `graph:acct_dests:{account_hash}:1h` | `HLL` | HyperLogLog of `dest_hash` | `2h` | Rapid unique-beneficiary fan-out (mule/ATO pattern) |
 | `cod:buyer:{account_hash}` | `HASH` | `orders`, `cod_orders`, `prepaid_share`, `rto_90d`, `cancel_90d`, `updated_ts` | `14d` | Pre-computed checkout-time historical COD trust vector |
 | `wh:seen:{provider}:{event_id}` | `STRING` | `"1"` (`SET NX EX`) | `48h` | Fast webhook duplicate short-circuit (PostgreSQL `UNIQUE` stays authoritative) |
+| `pg:downtime:{gateway}:{method}:{issuer_bank}` | `HASH` | `status`, `severity`, `external_downtime_id`, `window_end_epoch`, `provider_updated_at` | `max(60, end - now)` (fallback `30m`) | Proactive Bank Downtime Webhook flag checked alongside CUSUM; safety TTL prevents permanent lockouts if `resolved` webhook is dropped |
 
 **Graceful Degradation:** If Redis read exceeds `15ms` or is unreachable during `/v1/evaluate`:
 - Pillar 1 falls back to in-memory NPCI Beta priors (`degraded_mode_flags += ["redis_sr_fallback"]`).
@@ -306,3 +336,129 @@ stateDiagram-v2
 | **Integer `amount_paise`** | `float` INR | Eliminates IEEE-754 rounding bugs in thresholds, sums, and audit trails | Financial data modeling precision |
 | **HLL for entity fan-out (`graph:*`)** | Exact Redis `SET` of hashes | Caps per-key memory at ~12 KB even under bot floods with ~0.81% standard error | Bounded-memory approximate counting for abuse defense |
 | **Explicit `EXCLUDE_FROM_CHECKOUT_INFERENCE`** | Dropping post-order cols ad-hoc in notebooks | Prevents target leakage across offline training and online FastAPI contract by construction | Training/serving skew and temporal leakage prevention |
+
+---
+
+## 8. Target 5-Layer Hexagonal Directory Tree (`src/payment_project/` & `tests/`)
+
+Phase 4 wires the runtime application around strict inward Hexagonal boundaries:
+
+```text
+src/payment_project/
+├── main.py                              # FastAPI app entrypoint & middleware registration
+├── config.py                            # Typed Pydantic Settings (env, timeouts, thresholds)
+├── dependencies.py                      # Composition Root (FastAPI lifespan singletons + Depends())
+├── api/
+│   ├── schemas.py                       # Strict non-custodial Pydantic v2 request/response DTOs
+│   └── routes/
+│       ├── evaluate.py                  # POST /v1/evaluate hot path (<35ms p99)
+│       ├── webhooks.py                  # POST /v1/webhooks/{provider} (payments & bank downtime)
+│       └── radar.py                     # ClickHouse-backed Live Bank Outage Radar endpoints
+├── application/
+│   ├── evaluate_payment.py              # Use case orchestrating Q1/Q2/Q3 lanes & failure rescue policy
+│   ├── ingest_webhook.py                # Signature verification + idempotent state/downtime ingestion
+│   └── outbox_relay.py                  # FOR UPDATE SKIP LOCKED relay -> ClickHouse OLAP sink
+├── domain/                              # PURE CORE: zero imports from api/, adapters/, fastapi, redis, psycopg, clickhouse_connect
+│   ├── models.py                        # Immutable value objects (@dataclass(frozen=True, slots=True)), integer amount_paise, BankDowntimeEvent
+│   ├── ports/
+│   │   ├── feature_store.py             # typing.Protocol for Redis online feature & downtime reads/writes
+│   │   ├── inference.py                 # typing.Protocol for pure-float ONNX scoring ports
+│   │   ├── persistence.py               # typing.Protocol for OLTP writes + transactional outbox
+│   │   ├── telemetry_read.py            # typing.Protocol (CQRS read side) for Radar / Shadow analytics
+│   │   └── webhook_parser.py            # typing.Protocol for provider HMAC verification & event parsing
+│   ├── cod/
+│   │   └── cod_policy.py                # Q1 COD/RTO policy wrapper (ALLOW_COD | FORCE_PREPAID_ONLY)
+│   ├── fraud/
+│   │   └── ato_policy.py                # Q2 3-layer velocity + RBA/ONNX policy (ALLOW | STEP_UP_RBA | BLOCK)
+│   ├── routing/
+│   │   ├── cusum.py                     # TD-only CUSUM statistical smoke alarm
+│   │   ├── circuit_breaker.py           # Multi-signal breaker combining Signal A (Downtime Webhooks) + Signal B (CUSUM)
+│   │   └── bandit_router.py             # Contextual Thompson Sampling with NPCI Beta priors
+│   └── payments/
+│       └── state_machine.py             # Monotonic state_rank transition validator
+├── adapters/
+│   ├── cache/
+│   │   └── redis_store.py               # Pipelined Redis/Valkey implementation of FeatureStorePort
+│   ├── ml/
+│   │   └── onnx_inference.py            # ONNX Runtime CPUExecutionProvider adapter (batch=1)
+│   ├── db/
+│   │   ├── postgres_write.py            # ACID PostgreSQL write + outbox adapter
+│   │   ├── postgres_read.py             # PostgreSQL OLTP read/lookup adapter
+│   │   └── clickhouse_repo.py           # ClickHouse Radar query & async telemetry batch sink
+│   └── webhooks/
+│       ├── razorpay_adapter.py          # Razorpay HMAC + payment & payment.downtime.* parser
+│       └── cashfree_adapter.py          # Cashfree timestamp/signature + HEALTH_ALERT parser
+├── data/
+│   ├── profiler.py                      # Raw 38-file data-quality & deep audit reporter
+│   └── etl_duckdb.py                    # Canonical DuckDB Parquet ETL modules (npci_etl.py, paysim_etl.py, cod_rto_etl.py)
+└── ml/
+    ├── train_cod.py                     # Offline COD/RTO LightGBM -> ONNX trainer
+    ├── train_ato.py                     # Offline PaySim LightGBM -> ONNX trainer
+    └── fit_npci_priors.py               # Monthly NPCI Beta prior fitting & export
+
+tests/
+├── fakes.py                             # Typed in-memory fakes implementing domain.ports Protocols
+├── unit/                                # Fast isolated domain & application unit tests
+├── contract/                            # Shared port contract suites run against BOTH fakes & real adapters
+└── integration/                         # End-to-end Docker / DB / HTTP webhook integration tests
+```
+
+> **Current Pre-Phase-4 Module Map:** Implemented Phase 1–3 modules currently live under `data/{profiler,npci_etl,paysim_etl,cod_rto_etl}.py`, `routing/{priors,cusum,router,simulator}.py`, and `models/{metrics,ato_guard,ato_trainer}.py`, and will align cleanly into `domain/`, `adapters/`, `data/`, and `ml/` during Phase 4 runtime wiring.
+
+---
+
+## 9. LLD Principles & Design Patterns Matrix
+
+### SOLID Enforcement
+
+| Principle | How Enforced in `PaymentProject` |
+| :--- | :--- |
+| **SRP (Single Responsibility)** | Every module under `src/payment_project/` opens with a 1–2 line module docstring stating its single responsibility and design pattern; e.g., `cusum.py` tracks TD drift only, while `razorpay_adapter.py` owns Razorpay signature checks & payload mapping. |
+| **OCP (Open-Closed)** | New payment gateways (`payu_adapter.py`) or updated ONNX artifacts plug in via existing `webhook_parser.py` / `inference.py` ports without touching `application/evaluate_payment.py` or `domain/`. |
+| **LSP (Liskov Substitution)** | Parameterized **`tests/contract/`** suites run identical behavioral assertions against both `tests/fakes.py` and concrete Redis/Postgres/Webhook adapters, preventing subtle semantic drift. |
+| **ISP (Interface Segregation)** | Dedicated focused ports (`feature_store.py`, `inference.py`, `webhook_parser.py`) plus explicit **CQRS split** between `persistence.py` (OLTP writes + outbox) and `telemetry_read.py` (Radar analytical reads). |
+| **DIP (Dependency Inversion)** | `domain/` and `application/` depend solely on **`typing.Protocol`** ports (`abc.ABC` reserved only if shared helper methods are ever needed). `dependencies.py` wires concrete implementations at startup (`lifespan` + `Depends()`). CI enforces inward dependency direction via **`import-linter`**. |
+
+### 7 Core Design Patterns
+1. **Hexagonal Architecture (Ports & Adapters):** Isolates pure financial/ML decision logic (`domain/`) from FastAPI, Redis, PostgreSQL, ClickHouse, ONNX Runtime, and provider webhooks.
+2. **Strategy Pattern:** Interchangeable routing, ATO policy, and COD policy engines behind `typing.Protocol` interfaces.
+3. **Adapter Pattern:** Translates provider-specific Razorpay/Cashfree webhooks, ONNX tensors, and DB clients into canonical domain events.
+4. **Finite State Machine:** Monotonic `state_rank` enforcement ensures late/reordered webhooks never corrupt terminal captures or CUSUM telemetry.
+5. **Multi-Signal Circuit Breaker:** Combines Signal A (Official Bank Downtime Webhooks) with Signal B (TD-only CUSUM) to prevent both planned-maintenance failures and sudden outages.
+6. **Immutable Value Objects:** Integer **`amount_paise`** everywhere plus `@dataclass(frozen=True, slots=True)` / frozen Pydantic value objects prevent precision drift and unintended mutation.
+7. **Transactional Outbox:** Persists `BANK_DOWNTIME_UPDATED` and audit records into `domain_outbox_events` in the same ACID PostgreSQL transaction, relayed asynchronously via `FOR UPDATE SKIP LOCKED`.
+
+---
+
+## 10. Official Bank Downtime Webhooks Design (Phase 4)
+
+Official PG health alerts complement reactive TD-only CUSUM by preempting scheduled maintenance windows and flagging outages on low-traffic bank rails.
+
+### Domain Event Model (`domain/models.py`)
+```python
+@dataclass(frozen=True, slots=True)
+class BankDowntimeEvent:
+    provider: Literal["RAZORPAY", "CASHFREE"]
+    external_downtime_id: str
+    status: Literal["SCHEDULED", "ACTIVE", "RESOLVED", "CANCELLED"]
+    severity: Literal["HIGH", "MEDIUM", "LOW"]
+    payment_method: str  # UPI | NETBANKING | CARD
+    issuer_bank_code: str
+    window_start: datetime
+    window_end: datetime | None
+    provider_updated_at: datetime
+```
+
+### Provider Adapter Mapping & Guards
+- **`adapters/webhooks/razorpay_adapter.py`:**
+  - Handles `payment.downtime.scheduled`, `payment.downtime.started`, `payment.downtime.updated`, `payment.downtime.resolved`, and `payment.downtime.cancelled`.
+  - Reads `down_*` entity ID as `external_downtime_id`, deduplicates on `x-razorpay-event-id` (`wh:seen:razorpay:{event_id}` + PostgreSQL `UNIQUE`), and verifies Razorpay HMAC signature on raw bytes.
+  - Enforces **stale-event guard**: rejects transitions where incoming `updated_at <= stored.provider_updated_at` as `IGNORED_STALE`.
+  - **Routing invariant:** Marks the `(gateway, method, issuer_bank)` unhealthy in Q3 **only when `status == "ACTIVE"`** (not when merely `SCHEDULED` for a future window).
+- **`adapters/webhooks/cashfree_adapter.py`:**
+  - Handles `HEALTH_ALERT` webhooks (`OPEN`, `UPDATE`, `RESOLVED`; `type`: `SCHEDULED | UNSCHEDULED`; `impact`: `HIGH | MEDIUM | LOW`; expands affected `instruments` issuers into canonical `issuer_bank_code` values).
+  - Verifies Cashfree `x-cashfree-timestamp` + `x-cashfree-signature` HMAC digest over raw payload + timestamp.
+  - Enforces **stale-event guard** via `event_time` comparison against `provider_updated_at`.
+- **Storage, Outbox & Mandatory Redis TTL:**
+  - Upserts row in `bank_downtime_events` (`PK (provider, external_downtime_id)`) **only if** `EXCLUDED.provider_updated_at > bank_downtime_events.provider_updated_at` and appends `BANK_DOWNTIME_UPDATED` into `domain_outbox_events` in the same ACID transaction.
+  - Updates `pg:downtime:{gateway}:{method}:{issuer_bank}` (`HASH`) in Redis: writes `ACTIVE` state with mandatory TTL `max(60, window_end - now)` (falling back to **`30m` default TTL** if `window_end` is `None`), or clears/expires key immediately on `RESOLVED` / `CANCELLED`. Mandatory TTL guarantees a lost resolution webhook can never lock out a healthy bank indefinitely.
