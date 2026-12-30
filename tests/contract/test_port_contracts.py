@@ -243,17 +243,17 @@ def test_redis_feature_store_contracts_ttls_and_timeout_fallback() -> None:
     cfg = CusumConfig(slack=0.05, threshold_h=2.5, cooldown_seconds=30.0)
     now_epoch = time.time()
 
-    # PgStateStore laws over Redis pipelined hashes
+    # PgStateStore laws over Redis pipelined hashes (past offsets avoid future-minute bucket drift)
     for i in range(4):
         state_port.record_outcome(
-            "RAZORPAY", "UPI", "SBI", "BD", prior, now_ts=now_epoch + i, cusum_config=cfg
+            "RAZORPAY", "UPI", "SBI", "BD", prior, now_ts=now_epoch - 30.0 + i, cusum_config=cfg
         )
     snap_bd = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
     assert snap_bd.live_bd == 4 and snap_bd.cusum.tripped is False
 
     for i in range(3):
         state_port.record_outcome(
-            "RAZORPAY", "UPI", "SBI", "TD", prior, now_ts=now_epoch + 10 + i, cusum_config=cfg
+            "RAZORPAY", "UPI", "SBI", "TD", prior, now_ts=now_epoch - 10.0 + i, cusum_config=cfg
         )
     snap_td = state_port.get_snapshot("RAZORPAY", "UPI", "SBI", prior)
     assert snap_td.live_td == 3 and snap_td.cusum.tripped is True
