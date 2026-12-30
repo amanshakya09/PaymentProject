@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -96,10 +96,12 @@ class RedisFeatureStore:
         *,
         window_minutes: int = _SR_WINDOW_MINUTES,
         default_downtime_ttl_seconds: int = 1800,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = client
         self._window_minutes = max(1, window_minutes)
         self._default_downtime_ttl = max(60, default_downtime_ttl_seconds)
+        self._clock = clock
 
     def _sr_key(
         self,
@@ -134,9 +136,12 @@ class RedisFeatureStore:
         rail: PaymentRail,
         issuer_bank_code: str,
         prior: BetaPrior,
+        *,
+        now_ts: float | None = None,
     ) -> PgStatsSnapshot:
         """Read 1h pipelined SR buckets and CUSUM hash; fall back cleanly on Redis timeout."""
-        now_min = int(time.time() // 60)
+        ts = self._clock() if now_ts is None else now_ts
+        now_min = int(ts // 60)
         try:
             pipe = self._client.pipeline(transaction=False)
             for offset in range(self._window_minutes):
@@ -196,7 +201,7 @@ class RedisFeatureStore:
         cusum_config: CusumConfig,
     ) -> PgStatsSnapshot:
         """Increment 1m bucket counter and advance TD-only CUSUM hash atomically via pipeline."""
-        prev = self.get_snapshot(pg, rail, issuer_bank_code, prior)
+        prev = self.get_snapshot(pg, rail, issuer_bank_code, prior, now_ts=now_ts)
         next_cusum = update_cusum_state(
             prev.cusum,
             outcome,

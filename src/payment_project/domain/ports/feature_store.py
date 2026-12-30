@@ -26,6 +26,8 @@ class PgStateStore(Protocol):
         rail: PaymentRail,
         issuer_bank_code: str,
         prior: BetaPrior,
+        *,
+        now_ts: float | None = None,
     ) -> PgStatsSnapshot: ...
 
     def record_outcome(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from payment_project.domain.models import (
@@ -123,12 +124,14 @@ class SmartGatewayRouter:
         downtime_store: DowntimeFlagPort | None = None,
         config: RouterConfig | None = None,
         seed: int | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._priors = prior_store
         self._store = state_store
         self._downtime_store = downtime_store
         self._config = config or RouterConfig()
         self._rng = random.Random(seed)  # nosec B311
+        self._clock = clock
 
     @property
     def config(self) -> RouterConfig:
@@ -168,7 +171,7 @@ class SmartGatewayRouter:
         now_ts: float | None = None,
     ) -> RoutingDecision:
         """Rank candidate payment gateways using CUSUM filtering + Thompson Sampling."""
-        ts_now = time.time() if now_ts is None else now_ts
+        ts_now = self._clock() if now_ts is None else now_ts
         prior = self._priors.get_prior(context.issuer_bank_code)
         unique_pgs = tuple(dict.fromkeys(context.candidate_pgs))
 
@@ -181,7 +184,7 @@ class SmartGatewayRouter:
         ts_dt = datetime.fromtimestamp(ts_now, tz=UTC)
         for pg in unique_pgs:
             snap = self._store.get_snapshot(
-                pg, context.payment_rail, context.issuer_bank_code, prior
+                pg, context.payment_rail, context.issuer_bank_code, prior, now_ts=ts_now
             )
             if snap.degraded:
                 any_degraded = True
@@ -278,7 +281,7 @@ class SmartGatewayRouter:
         now_ts: float | None = None,
     ) -> PgStatsSnapshot:
         """Record live transaction outcome back into PG corridor counters and CUSUM state."""
-        ts_now = time.time() if now_ts is None else now_ts
+        ts_now = self._clock() if now_ts is None else now_ts
         prior = self._priors.get_prior(context.issuer_bank_code)
         return self._store.record_outcome(
             pg,
